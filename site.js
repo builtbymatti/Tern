@@ -5,7 +5,6 @@ function animate(element, frames, duration = 260) {
   if (!reduced.matches) element.animate(frames, {duration, easing:'cubic-bezier(.18,.78,.26,1)'});
 }
 
-$('.follow').append($('.github').cloneNode(true));
 for (const modal of $$('dialog')) {
   modal.insertAdjacentHTML('afterbegin','<button class="close" aria-label="Close" autofocus><s>close</s></button>');
   modal.querySelector('.close').onclick = () => modal.close();
@@ -30,36 +29,6 @@ function showModal(id) {
 }
 for (const el of $$('[data-open]')) el.onclick = () => showModal(el.dataset.open);
 
-async function stars() {
-  const {repository, stars} = window.TERN || {};
-  let value = stars;
-  const key = 'tern-stars-' + repository;
-  if (value === null) {
-    let cached;
-    try { cached = JSON.parse(localStorage.getItem(key)); } catch {}
-    value = cached?.value;
-    if (!cached || Date.now()-cached.time > 3600000) {
-      try {
-        const response = await fetch('https://api.github.com/repos/'+repository, {signal:AbortSignal.timeout(4500)});
-        if (response.ok) {
-          value = (await response.json()).stargazers_count;
-          localStorage.setItem(key,JSON.stringify({time:Date.now(),value}));
-        }
-      } catch { /* Offline and rate-limited visitors retain the last successful count. */ }
-    }
-  }
-  if (!Number.isSafeInteger(value) || value<0) {
-    for (const badge of $$('.count')) badge.remove();
-    return;
-  }
-  for (const counter of $$('.stars')) {
-    counter.textContent = value.toLocaleString('en-US');
-    counter.setAttribute('aria-label',counter.textContent+' stars');
-    animate(counter,[{opacity:0,transform:'translateY(4px)'},{opacity:1,transform:'none'}]);
-  }
-}
-stars();
-
 const toggle = $('#toggle');
 function menu(open) {
   toggle.setAttribute('aria-expanded',open);
@@ -77,7 +46,7 @@ $('header').addEventListener('focusout',e => { if (!$('header').contains(e.relat
 
 const captions = [
   'Jump between pages or search the whole document as you type.',
-  'Select a sentence to bring highlights and notes right to your fingertips.',
+  'Select text to highlight it or add a note.',
   'Drag a thumbnail to move a page. Save a copy to keep the original intact.'
 ];
 const scenes = $$('.scenes button');

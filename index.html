@@ -4,22 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tern – A bloody fast PDF reader for Mac</title>
-<meta name="description" content="Tern is an open-source PDF reader for Mac, written in Blood. Search, annotate and reorder pages offline.">
+<meta name="description" content="A free, open-source PDF reader for Mac. Search, highlight and rearrange pages offline.">
 <meta name="theme-color" content="#fdfcf9">
 <meta property="og:title" content="Tern – A bloody fast PDF reader for Mac">
-<meta property="og:description" content="Open source. Built for Mac. Written in Blood. The language.">
+<meta property="og:description" content="Tern searched a 400-page PDF in 113 ms on an M1 Pro. Free and open source for Mac.">
 <meta property="og:image" content="https://builtbymatti.github.io/Tern/cover.png">
 <link rel="icon" href="bird.svg">
 <link rel="preload" href="TernSans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="TernText.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
-<script defer src="config.js"></script>
 <script defer src="site.js"></script>
-<script defer src="mesh.js"></script>
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
-<symbol id="star" viewBox="0 0 24 24"><path d="M12 2.8c.5 0 .7.5 1 .99l2.54 5.12 5.73.84c1 .14 1.15.93.49 1.57l-4.15 4.04.98 5.7c.15.89-.5 1.32-1.23.94L12 19.2 6.64 22c-.73.38-1.38-.05-1.23-.94l.98-5.7-4.15-4.04c-.66-.64-.51-1.43.49-1.57l5.73-.84L11 3.79c.3-.49.5-.99 1-.99Z"/></symbol>
 <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
 <symbol id="up" viewBox="0 0 24 24"><path d="M12 21V3M4 11l8-8 8 8"/></symbol>
 <symbol id="moon" viewBox="0 0 24 24"><path d="M21 14A9 9 0 1 1 10 3a8 8 0 0 0 11 11Z"/></symbol>
@@ -27,19 +24,17 @@
 </svg>
 <main id="top">
 <section class="hero" aria-labelledby="headline">
-<canvas aria-hidden="true" id="sky"></canvas>
 <header>
 <a class="brand" href="#top"><img alt="" src="bird.svg">Tern</a>
 <nav id="links"><a href="#tour">Features</a><a href="#performance">Performance</a><a href="#faq">FAQ</a></nav>
-<button id="notes" data-open="journal">Build notes <i>out</i></button>
+<a class="source" href="https://github.com/builtbymatti/Tern">GitHub <i>out</i></a>
 <button id="toggle" aria-expanded="false" aria-controls="links" aria-label="Toggle navigation"><span></span><span></span></button>
 </header>
 <div class="intro">
-<div class="status"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 0c0 2.8-2.1 5.3-4.9 5.4C12 3 14.2.3 17 0ZM21 8c-4.2 2.6-3 8 .8 9.2C20.8 20 18.8 23.8 16.7 24c-1.6 0-2.4-1-4.3-1s-2.9 1-4.3 1C4.8 24 .6 15.4 2.7 10.1 4 6.7 7.1 5.2 10.1 6.3c2.4.9 2.1.9 4.7-.1C17 5.4 19.6 6 21 8Z"/></svg>macOS 15+ · Apple silicon</div>
 <h1 id="headline">A bloody fast PDF reader.</h1>
-<p>Open source. Built for Mac.<br>Written in <a class="bloodlink" href="#performance"><svg viewBox="0 0 20 24" aria-hidden="true"><path fill="#de3c28" d="M10 0C8 6 1 11 1 15a9 9 0 0 0 18 0c0-5-7-10-9-15Z"/><path d="M5 15q0 4 4 5" stroke="white" fill="none" stroke-width="1.6" stroke-linecap="round"/></svg>Blood</a>. The language.</p>
-<div class="actions"><a class="download" href="https://github.com/builtbymatti/Tern/releases/latest/download/Tern-macOS-arm64.zip"><i>up</i>Download for Mac</a>
-<a class="github" href="https://github.com/builtbymatti/Tern"><svg aria-hidden="true" viewBox="0 0 24 24" class="gh"><path fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.66 22.61c.58.11.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.06-.72.08-.71.08-.71 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.38.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.31 1.2-3.12-.12-.29-.52-1.48.11-3.08 0 0 .98-.31 3.19 1.19a11 11 0 0 1 5.81 0c2.21-1.5 3.18-1.19 3.18-1.19.64 1.6.24 2.79.12 3.08.75.81 1.19 1.85 1.19 3.12 0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.07.79 2.16v3.17c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>Star on GitHub<span class="count"><i>star</i><span class="stars" aria-label="Star count unavailable">–</span></span></a></div>
+<p>On an M1 Pro, Tern searched a 400-page PDF in <a href="#performance">113 ms</a>.</p>
+<a class="download" href="https://github.com/builtbymatti/Tern/releases/latest/download/Tern-macOS-arm64.zip"><i>up</i>Download for Mac</a>
+<small>Free · macOS 15 or later · Apple silicon</small>
 </div>
 <figure id="tour" aria-label="Tern product illustrations">
 <div class="frame" data-scene="0">
@@ -77,115 +72,78 @@
 <p id="caption" aria-live="polite">Jump between pages or search the whole document as you type.</p>
 </figure>
 </section>
-<section class="performance" id="performance">
-<div class="wrap story">
-<div class="copy">
-<h2>Written <br>in Blood.</h2>
-<p>We’d like Tern to be the fastest <span>open-source</span> PDF reader on the Mac. So we’ve given a frankly unreasonable amount of thought to the gap between a double-click and page one.</p>
-<p>Tern is written in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood<i>out</i></a>, a compiled language without a garbage collector. The download is 2.6 MB, including the sample journal.</p>
-<button class="textlink" data-open="bench">See the search benchmark <i>out</i></button>
-</div>
-<div class="sculpture"><canvas id="sheets" aria-hidden="true"></canvas></div>
-</div>
-<section class="wrap comparison" id="comparison" aria-labelledby="compare-title">
+<section class="wrap performance" id="performance" aria-labelledby="speed-title">
+<div class="results" id="engine">
 <div>
-<h2 id="compare-title">4.14 MB.</h2>
-<p>That’s the entire Tern app, including the sample PDF. Adobe Acrobat’s app bundle was about 430 times as large on our Mac.</p>
-<p style="margin-top:16px">With the same 400-page PDF open, our previous version used 79% less memory. It took 47% less time to show a titled window with first-page text.</p>
-<p class="conditions">M1 Pro · 16 GB · macOS 26.0<br>Different window sizes and zoom settings.</p>
-<button class="textlink" data-open="opening">How we measured <i>out</i></button>
+<h2 id="speed-title">Searching 400 pages</h2>
+<p>Tern starts searching on the page you’re reading. You can jump to a match while it checks the rest of the document.</p>
+<p>Counting all 3,004 mentions of “concrete” in the test manual took 71% less time than in the previous release. Turning a page took about half as long.</p>
 </div>
-<div class="plot">
-<div><h3>App size</h3>
-<div class="metric"><span>Tern 0.5.0</span><div class="track" aria-hidden="true"><div style="width:0.2324%"></div></div><strong>4.14 MB</strong></div>
-<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>1.78 GB</strong></div></div>
-<div><h3>Memory with the PDF open</h3>
-<div class="metric"><span>Tern 0.4.0</span><div class="track" aria-hidden="true"><div style="width:20.6777%"></div></div><strong>200 MiB</strong></div>
-<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>968 MiB</strong></div></div>
-<div><h3>Time to first-page text</h3>
-<div class="metric"><span>Tern 0.4.0</span><div class="track" aria-hidden="true"><div style="width:52.6800%"></div></div><strong>390 ms</strong></div>
-<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>741 ms</strong></div></div>
+<div>
+<table>
+<thead><tr><th scope="col">400-page manual</th><th scope="col">Previous</th><th scope="col">Current</th></tr></thead>
+<tbody>
+<tr><th scope="row">First match</th><td>47 ms</td><td>48 ms</td></tr>
+<tr><th scope="row">All matches</th><td>394 ms</td><td>113 ms</td></tr>
+<tr><th scope="row">Turn a page</th><td>11 ms</td><td>5.3 ms</td></tr>
+<tr><th scope="row">Zoom to 320%</th><td>29 ms</td><td>12 ms</td></tr>
+</tbody>
+</table>
+<p class="conditions">Median times on an M1 Pro MacBook Pro. Zooming in on scans and turning pages in dense drawings took longer than before.</p>
+<button class="textlink" data-open="engine-bench">Full results and test files</button>
 </div>
-</section>
-<section class="wrap engine" id="engine" aria-labelledby="engine-title">
-<div class="lead">
-<h2 id="engine-title">Our own engine.</h2>
-<div><p>Tern 0.5.0 reads and draws PDFs itself, in Blood, without Apple’s PDFKit. We timed it against 0.4.0 with a 400-page text document.</p>
-<p class="conditions">M1 Pro · 16 GB · macOS 26.0<br>Not comparable with the Acrobat test above.</p></div>
 </div>
-<div class="cells">
-<div><h3>Open the file</h3>
-<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:11.8892%"></div></div><strong>34 ms</strong></div>
-<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>283 ms</strong></div></div>
-<div><h3>Turn a page</h3>
-<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:48.0923%"></div></div><strong>5.3 ms</strong></div>
-<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>11 ms</strong></div></div>
-<div><h3>Zoom in</h3>
-<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:41.6918%"></div></div><strong>12 ms</strong></div>
-<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>29 ms</strong></div></div>
-<div><h3>Count every match</h3>
-<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:28.6909%"></div></div><strong>113 ms</strong></div>
-<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>394 ms</strong></div></div>
-<div><h3>Memory with it open</h3>
-<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:64.2236%"></div></div><strong>103 MiB</strong></div>
-<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>161 MiB</strong></div></div>
-<div class="slower"><h3>Not faster yet</h3>
-<p>In scans, jumping and zooming take up to 1.7 times as long as before. Pages packed with fine lines take up to 3.9 times as long. Those are next.</p>
-<button class="textlink" data-open="engine-bench">All the numbers <i>out</i></button></div>
+<section class="results" id="comparison" aria-labelledby="compare-title">
+<div>
+<h2 id="compare-title">Tern and Acrobat</h2>
+<p>In a separate test, an earlier release of Tern took 47% less time than Adobe Acrobat to show the first page’s text. It used 79% less memory with the manual open.</p>
+</div>
+<div>
+<table>
+<thead><tr><th scope="col">400-page manual</th><th scope="col">Earlier Tern</th><th scope="col">Acrobat</th></tr></thead>
+<tbody>
+<tr><th scope="row">Time to first text</th><td>390 ms</td><td>741 ms</td></tr>
+<tr><th scope="row">Memory in use</th><td>200 MiB</td><td>968 MiB</td></tr>
+</tbody>
+</table>
+<p class="conditions">Medians on the same M1 Pro. Window sizes and zoom levels differed. The current release hasn’t been tested against Acrobat.</p>
+<button class="textlink" data-open="opening">Test conditions and data</button>
 </div>
 </section>
-<div class="wrap specs">
-<div><s>search</s><h3>Search ahead.</h3><p>Tern searches on several cores in the background, starting near the page you’re reading. Jump to the first match while the rest come in.</p></div>
-<div><s>pages</s><h3>Travel light.</h3><p>Tern keeps the thumbnails you can see in memory, plus a row on either side. Page 947 can wait its turn.</p></div>
-<div><s>open</s><h3>Stay local.</h3><p>Read, annotate and reorder pages offline. Your PDFs stay on your Mac, right where you left them.</p></div>
-</div>
 </section>
 <section class="wrap faq" id="faq"><h2>FAQ</h2><div>
-<details id="release"><summary>How do I install Tern?</summary><p><a href="https://github.com/builtbymatti/Tern/releases/latest/download/Tern-macOS-arm64.zip">Download Tern for Mac</a>, unzip it and drag Tern to Applications. Tern is signed and notarized. It requires an Apple silicon Mac running macOS 15 or later and has been tested on macOS 26. <a href="https://github.com/builtbymatti/Tern/releases/latest">Release notes and checksum</a></p></details>
-<details><summary>Is Tern free?</summary><p>Yes. Tern is open source under the MIT license. <a href="https://github.com/builtbymatti/Tern">Browse the code on GitHub</a>.</p></details>
-<details><summary>What can I do with a PDF?</summary><p>Search the text, highlight a passage or leave a note. You can also move, rotate and extract pages. You can’t fill in forms yet. Tern saves a separate copy. Locked files keep their password, but digital signatures are no longer valid in a copy, so check it before sharing.</p></details>
-<details><summary>How fast is it?</summary><p>In our 400-page test, Tern 0.5.0 marked the first match in 48 ms and counted all 3,004 in 113 ms. Both are medians on an M1 Pro. Scans without a text layer aren’t searchable. <button data-open="engine-bench">See the test and raw data</button></p></details>
-<details><summary>Does Tern need an account?</summary><p>No. Reading, search and editing all work offline.</p></details>
-<details><summary>Why another PDF reader?</summary><p>We thought opening a PDF ought to be a small affair. We’ve since made rather a large project of it.</p></details>
+<details id="release"><summary>How do I install Tern?</summary><p><a href="https://github.com/builtbymatti/Tern/releases/latest/download/Tern-macOS-arm64.zip">Download Tern</a>, unzip it and drag it to Applications. You’ll need an Apple silicon Mac with macOS 15 or later. Tern is signed and notarized. It’s been tested on macOS 26. <a href="https://github.com/builtbymatti/Tern/releases/latest">Release notes and checksum</a></p></details>
+<details><summary>Can I use Tern offline?</summary><p>Yes. You can read, search and edit PDFs without an account or an internet connection. Your files stay on your Mac.</p></details>
+<details><summary>Can I search a scanned PDF?</summary><p>Only if the scan includes a text layer. Tern can’t recognize words in images.</p></details>
+<details><summary>Can I fill in forms?</summary><p>No. You can highlight text, add notes and rearrange, rotate or extract pages.</p></details>
+<details><summary>Will saving change my original PDF?</summary><p>No. Press ⌘S to save a separate copy. Password protection carries over, but digital signatures are no longer valid in the copy. Check the copy before sharing it.</p></details>
+<details><summary>Is Tern open source?</summary><p>Yes. Tern is a side project that started as a way to try <a href="https://blood-lang.org/">Blood</a>. The <a href="https://github.com/builtbymatti/Tern">source code</a> is available under the MIT license.</p></details>
 </div></section>
 </main>
-<footer><div class="wrap"><a class="brand" href="#top"><img alt="" src="bird.svg">Tern</a><div class="follow"></div><a href="#top">Back to top <i>up</i></a></div></footer>
-<dialog id="journal" aria-labelledby="journalTitle">
-<h2 id="journalTitle">Build notes</h2>
-<h3>A page at a time</h3>
-<p>Open a long book and most of its pages will spend the whole session out of sight. Tern draws just the strip of thumbnails you can see, plus a little room to scroll.</p>
-<p>The same idea guides search. Tern splits the document into batches of 64 pages. The batch you’re reading goes first. When a result arrives, you can jump to it immediately.</p>
-<h3>A small matter of buttons</h3>
-<p>When you press a button, it shrinks a little. The clickable area stays put. You’ve already aimed once. That ought to do.</p>
-<p>With Reduce Motion turned on in macOS, the button simply changes color.</p>
-<button class="textlink" data-open="bench">Search benchmark <i>out</i></button>
-</dialog>
+<footer><div class="wrap"><a class="brand" href="#top"><img alt="" src="bird.svg">Tern</a><a href="https://github.com/builtbymatti/Tern/issues/new">Report a bug</a><a href="#top">Back to top <i>up</i></a></div></footer>
 <dialog id="opening" aria-labelledby="open-title">
 <h2 id="open-title">Tern and Adobe Acrobat</h2>
-<p>We measured the size of Tern 0.5.0 and the memory and opening time of Tern 0.4.0, which still used PDFKit. We compared them with Adobe Acrobat 26.003.22210 on the same M1 Pro MacBook Pro. Each chart has its own scale. Shorter bars mean less storage, memory or time.</p>
-<h3>Installed app size</h3>
-<p>We added up the regular files inside each .app bundle, excluding symbolic links. Tern 0.5.0 contained 4,138,050 bytes and Acrobat contained 1,780,725,277 bytes. These decimal sizes exclude separate services, system frameworks, caches and installers. Acrobat includes additional features.</p>
+<p>The comparison used Tern 0.4.0 and Adobe Acrobat 26.003.22210 on a plugged-in M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0.</p>
+<h3>Time to first-page text</h3>
+<p>Each app opened the same <a href="benchmark/manual-400.pdf" download="tern-benchmark-manual-400.pdf">400-page PDF</a> 30 times, alternating order after one warmup. A timer started at the macOS open request and stopped when a window capture showed the filename and at least ten lines of page text.</p>
+<p>Tern showed two pages at 48% zoom. Acrobat showed one page in a larger window at a different zoom. Larger windows can take longer to capture. Each run launched a new instance. An existing Acrobat session stayed open.</p>
+<p><a href="benchmark/open.csv" download>Opening times</a> · <a href="benchmark/open.swift" download>Timer</a></p>
 <h3>Memory with the PDF open</h3>
-<p>After page text appeared, we sampled the macOS physical footprint once a second from 10 through 14 seconds. We summed each new process and its descendants. Separately managed services, including XPC helpers, and the existing Acrobat session are excluded.</p>
-<p>After one warmup per app, we alternated launch order for six pairs. We took the median of each launch’s five readings, then the median across launches. Tern’s launch medians ranged from 198.6 to 205.0 MiB and Acrobat’s from 959.4 to 978.9 MiB. These are short idle readings, not peak usage.</p>
+<p>For six launches per app, the sampler recorded memory once a second from 10 to 14 seconds after text appeared. The table shows the median of the six launch medians. It includes the app and its child processes, excluding separate services and the existing Acrobat session.</p>
 <p><a href="benchmark/memory.csv" download>Memory readings</a> · <a href="benchmark/memory.swift" download>Memory sampler</a></p>
-<h3>From launch to page text</h3>
-<p>We opened the same 400-page PDF in Tern 0.4.0 and Adobe Acrobat 26.003.22210. A separate program timed each launch from the macOS open request until it captured a window with the file’s name and at least ten bands of text in the first page’s body.</p>
-<dl><dt>Median · Tern</dt><dd>390 ms</dd><dt>Median · Acrobat</dt><dd>741 ms</dd><dt>95th percentile · Tern</dt><dd>416 ms</dd><dt>95th percentile · Acrobat</dt><dd>862 ms</dd></dl>
-<p>Tern ranged from 351 to 424 ms and Acrobat from 693 to 1036 ms. We alternated launch order for 30 pairs after one warmup each. Each launch used a new background instance on a plugged-in M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0. An existing Acrobat process stayed open.</p>
-<p>Tern opened two pages side by side at 48% in a 1,019 × 757 point window. Acrobat showed a single page in a larger window at a different zoom. The timer includes waiting for the filename in the window title, polling and capturing the window. A larger window can take longer to capture. This measures one opening task with warm caches. It doesn’t measure input readiness, search or rendering all 400 pages.</p>
-<p><a href="benchmark/open.csv" download>Raw timings</a> · <a href="benchmark/manual-400.pdf" download="tern-benchmark-manual-400.pdf">Test PDF</a> · <a href="benchmark/open.swift" download>External timer</a></p>
+<h3>Installed size</h3>
+<p>The Tern 0.5.0 app takes up 4.14 MB, including the sample PDF. Acrobat takes up 1.78 GB. These totals count files inside each app, excluding symbolic links, installers and separate services.</p>
 <details><summary>Repeat the test</summary>
-<p>Save the PDF as tern-benchmark-manual-400.pdf. The observer closes each test instance after the capture. Leave those windows untouched. It needs screen recording access and the same layouts on a 2× display. Check both warmup captures for readable text. The sampling regions depend on the layout. Run the commands at the top of each downloaded Swift file with paths to both apps and the PDF. Exclude run 0. For launch times, compare the median and the 29th sorted value per app. To check bundle sizes, replace the example path and run this command for each app.</p>
+<p>Save the PDF as tern-benchmark-manual-400.pdf. The observer closes each test instance after the capture. Leave those windows untouched. It needs screen recording access and the same layouts on a 2× display. Check both warmup captures for readable text. The sampling regions depend on the layout. Run the commands at the top of each downloaded Swift file with paths to both apps and the PDF. Exclude run 0. For launch times, compare the median for each app. To check bundle sizes, replace the example path and run this command for each app.</p>
 <pre><code>find "/path/to/Tern.app" -type f -exec stat -f %z {} + | awk '{sum += $1} END {print sum}'</code></pre><p>One MB is 1,000,000 bytes. One MiB is 1,048,576 bytes.</p></details>
 </dialog>
 <dialog id="engine-bench" aria-labelledby="engine-bench-title">
-<h2 id="engine-bench-title">Tern 0.5.0 and 0.4.0</h2>
-<p>This compares two versions of Tern. 0.4.0 draws with Apple’s PDFKit, 0.5.0 with our own engine. All values are medians. Bold marks values where 0.5.0 is more than 8% worse.</p>
-<table><thead><tr><td></td><th scope="col">0.4.0</th><th scope="col">0.5.0</th></tr></thead>
+<h2 id="engine-bench-title">Reading and search</h2>
+<p>Median results for Tern 0.4.0 and 0.5.0 on an M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0. Both releases used the same files and page size. The Mac ran on battery with other apps open.</p>
+<table><thead><tr><th scope="col">Task</th><th scope="col">0.4.0</th><th scope="col">0.5.0</th></tr></thead>
 <tbody><tr class="kind"><th colspan="3" scope="rowgroup">Text, 400 pages</th></tr>
 <tr><th scope="row">Open</th><td>283 ms</td><td>34 ms</td></tr>
-<tr class=worse><th scope="row">Jump to the middle</th><td>18 ms</td><td>20 ms</td></tr>
+<tr><th scope="row">Jump to the middle</th><td>18 ms</td><td>20 ms</td></tr>
 <tr><th scope="row">Next page</th><td>11 ms</td><td>5.3 ms</td></tr>
 <tr><th scope="row">Zoom to 320%</th><td>29 ms</td><td>12 ms</td></tr>
 <tr><th scope="row">First match</th><td>47 ms</td><td>48 ms</td></tr>
@@ -194,53 +152,31 @@
 </tbody>
 <tbody><tr class="kind"><th colspan="3" scope="rowgroup">Scans, 60 pages</th></tr>
 <tr><th scope="row">Open</th><td>298 ms</td><td>66 ms</td></tr>
-<tr class=worse><th scope="row">Jump to the middle</th><td>29 ms</td><td>49 ms</td></tr>
+<tr><th scope="row">Jump to the middle</th><td>29 ms</td><td>49 ms</td></tr>
 <tr><th scope="row">Next page</th><td>22 ms</td><td>7.4 ms</td></tr>
-<tr class=worse><th scope="row">Zoom to 320%</th><td>45 ms</td><td>71 ms</td></tr>
-<tr class=worse><th scope="row">Memory</th><td>188 MiB</td><td>221 MiB</td></tr>
+<tr><th scope="row">Zoom to 320%</th><td>45 ms</td><td>71 ms</td></tr>
+<tr><th scope="row">Memory</th><td>188 MiB</td><td>221 MiB</td></tr>
 </tbody>
 <tbody><tr class="kind"><th colspan="3" scope="rowgroup">Dense drawings, 24 pages</th></tr>
-<tr class=worse><th scope="row">Open</th><td>173 ms</td><td>444 ms</td></tr>
-<tr class=worse><th scope="row">Jump to the middle</th><td>197 ms</td><td>539 ms</td></tr>
-<tr class=worse><th scope="row">Next page</th><td>132 ms</td><td>511 ms</td></tr>
+<tr><th scope="row">Open</th><td>173 ms</td><td>444 ms</td></tr>
+<tr><th scope="row">Jump to the middle</th><td>197 ms</td><td>539 ms</td></tr>
+<tr><th scope="row">Next page</th><td>132 ms</td><td>511 ms</td></tr>
 <tr><th scope="row">Zoom to 320%</th><td>457 ms</td><td>480 ms</td></tr>
-<tr class=worse><th scope="row">Memory</th><td>107 MiB</td><td>116 MiB</td></tr>
+<tr><th scope="row">Memory</th><td>107 MiB</td><td>116 MiB</td></tr>
 </tbody>
 <tbody><tr class="kind"><th colspan="3" scope="rowgroup">Without a PDF</th></tr>
 <tr><th scope="row">Launch</th><td>101 ms</td><td>102 ms</td></tr>
-<tr class=worse><th scope="row">Memory</th><td>24 MiB</td><td>26 MiB</td></tr>
+<tr><th scope="row">Memory</th><td>24 MiB</td><td>26 MiB</td></tr>
 </tbody>
 </table>
-<h3>About opening</h3>
-<p>Much of the time 0.4.0 takes to open a file is a pause before PDFKit sharpens the page. In three trials where we zoomed right after opening, it was sharp after 55 to 86 ms. You did have to sit through the pause, but the new engine isn’t eight times faster at drawing.</p>
-<h3>How we measured</h3>
-<p>Each clock starts with the command and stops when at least 99.9% of the visible page has sharp pixels in the window. The moment your display shows them isn’t included. We alternated the two versions after one warmup each, with 20 runs per version for text and scans, 10 for drawings, 15 for search and 30 for launch.</p>
-<p>Memory is the physical footprint of the app and its helpers nine seconds after launch, across five runs. The window and layout differ from our Acrobat test, so don’t compare these numbers with that one.</p>
-<p>We used an M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0, on battery and with other programs open. The timings come from a build one change older than the memory readings. Another eight runs with text and scans showed no difference in speed.</p>
-<p>Every page of the drawings file has 14,000 transparent curves. It’s a stress test, and 0.5.0 doesn’t pass it yet.</p>
-<h3>What 0.5.0 can’t do yet</h3>
-<p>Without PDFKit, you can’t fill in forms or look up a word with a gesture. Scans lose the text macOS could recognize in some of them. Pages print as pictures. JPEG 2000 images are still unpacked by macOS.</p>
-<p>Raw data: <a href="benchmark/engine/sharp-manual-400.csv" download>Text</a> · <a href="benchmark/engine/sharp-scan-60.csv" download>Scans</a> · <a href="benchmark/engine/sharp-vector-24.csv" download>Drawings</a> · <a href="benchmark/engine/feel-manual-400.csv" download>Search</a> · <a href="benchmark/engine/launch.csv" download>Launch</a> · <a href="benchmark/engine/memory.csv" download>Memory</a> · <a href="benchmark/engine/fixtures.swift" download>Test file generator</a> · <a href="benchmark/manual-400.pdf" download>Text PDF</a></p>
+<h3>Search</h3>
+<p>Each of 15 runs searched for “concrete” half a second after opening the manual. Timing started with the search and ended when Tern selected the first match or finished counting. The first match was on page one.</p>
+<h3>Opening and turning pages</h3>
+<p>Timing started with the command and ended when 99.9% of the visible page was sharp in the window, before the screen refreshed. Opening excludes app launch. Much of the earlier release’s opening time was a pause before the page sharpened.</p>
+<p>After one warmup each, the releases alternated for 20 runs per file for text and scans, 10 for drawings and 30 for launch. Each drawing contains 14,000 transparent curves.</p>
+<h3>Memory</h3>
+<p>Memory includes Tern and its helpers nine seconds after launch, across five runs. These readings followed a change to how Tern handles recent files. The window layout and timing differ from the Acrobat comparison.</p>
+<h3>Test files and data</h3>
+<p><a href="benchmark/engine/sharp-manual-400.csv" download>Text</a> · <a href="benchmark/engine/sharp-scan-60.csv" download>Scans</a> · <a href="benchmark/engine/sharp-vector-24.csv" download>Drawings</a> · <a href="benchmark/engine/feel-manual-400.csv" download>Search</a> · <a href="benchmark/engine/launch.csv" download>Launch</a> · <a href="benchmark/engine/memory.csv" download>Memory</a> · <a href="benchmark/engine/fixtures.swift" download>Test file generator</a> · <a href="benchmark/manual-400.pdf" download>Text PDF</a></p>
 </dialog>
-<dialog id="bench" aria-labelledby="targets">
-<h2 id="targets">Searching 400 pages</h2>
-<p>These are the results for Tern 0.4.0. Version 0.5.0 counts every match in 113 ms. We searched for “concrete” in a generated, text-heavy manual. All 30 runs found the first match on page 1 and counted 3,004 matches, confirmed independently with PDF.js.</p>
-<dl><dt>First match · median</dt><dd>47 ms</dd><dt>First match · 95th percentile</dt><dd>64 ms</dd><dt>All matches · median</dt><dd>398 ms</dd><dt>All matches · 95th percentile</dt><dd>417 ms</dd></dl>
-<p>First matches ranged from 36 to 105 ms. Full searches took 377 to 430 ms. Results vary with the text, PDF and Mac.</p>
-<p>We used an instrumented release build of Tern 0.4.0 on a plugged-in M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0. Each run started a fresh process with warm file caches. Run 0 was the warmup.</p>
-<p>Half a second after opening the file, the probe started Find with the full query. It timed selection of the first match and completion of the count, including text indexing. App launch, file opening, typing and screen presentation are excluded.</p>
-<p><a href="benchmark/manual-400.pdf" download>Test PDF</a> · <a href="benchmark/search.csv" download>Raw timings</a> · <a href="benchmark/search.patch" download>Benchmark patch</a></p>
-<details><summary>Reproduce the test</summary>
-<p>Download the PDF and patch to the root of a clean <a href="https://github.com/builtbymatti/Tern/tree/v0.4.0">v0.4.0 checkout</a>. With Xcode and Blood 0.0.24 on an Apple silicon Mac, run the following in a graphical session.</p>
-<pre><code>git apply -p0 search.patch
-cd native/tern
-./build.sh
-for i in {0..30}
-do
-  Tern.app/Contents/MacOS/Tern -NSTreatUnknownArgumentsAsOpen NO --probe "$PWD/../../manual-400.pdf"
-done</code></pre>
-<p>Exclude the first run. Sort each timing column separately. Average values 15 and 16 for the median and take value 29 for the 95th percentile.</p>
-</details>
-</dialog>
-
 </body></html>
