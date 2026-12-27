@@ -1,0 +1,338 @@
+namespace tern
+// Pages as small sheets on the same desk. Only the rows on screen exist, and no picture of a page is
+// ever drawn on the main thread.
+priv const SHEET_W:f64 = 112.0
+priv const RIM:f64 = 8.0
+priv const LEAD:f64 = 38.0
+priv const ROWS:u64 = 1000
+priv fn sheet_height(w:f64,h:f64) -> f64 { if w<=0.0 { 56.0 } else { hold(SHEET_W*h/w,56.0,160.0).round() } }
+// Every sheet hangs from the top of its row, so the first one lines up with the paper whatever its shape.
+priv fn sheet_box(w:f64,h:f64,slot:f64) -> Box {
+ let k = low(SHEET_W/high(w,1.0),slot/high(h,1.0))
+ let a = (w*k).round()
+ box(RIM+((SHEET_W-a)/2.0).round(),RIM,a,(h*k).round())
+}
+// The rows worth keeping: what is on screen and one more on each side.
+priv fn rows_near(top:f64,height:f64,row:f64,n:u64) -> Span {
+ let first:u64 = if top>row { (top/row).to_u64()-1 } else { 0 }
+ let last:u64 = if top+height<=0.0 { 0 } else { ((top+height)/row).to_u64()+2 }
+ let end = if last>n { n } else { last }
+ if first>=end { Span{at:0,len:0} } else { Span{at:first,len:end-first} }
+}
+// One row height per document, tall enough for its first dozen pages, so a wide cover does not shrink the
+// rest and turning or moving a page never shifts the rows around it.
+priv fn slot() -> f64 needs { Mac } {
+ let known = get(c"slot")
+ if known!=0 { return scalar_of(known) }
+ let h:f64 = 56.0
+ for i in 0..std.num.min(pages(),12) { let s = page_size(page_at(i)); h=high(h,sheet_height(s.x,s.y)) }
+ keep(c"slot",scalar(h))
+ h
+}
+priv fn row_of(i:u64,h:f64) -> Box { box(30.0-RIM,i.to_f64()*(h+LEAD),SHEET_W+RIM*2.0,h+LEAD) }
+priv fn make_rail() needs { Mac } {
+ let r = bounds_of(root())
+ let rail = view(root(),c"TernView",box(0.0,0.0,RAIL,r.h))
+ keep(c"rail",rail)
+ let scroll = view(rail,c"NSScrollView",box(0.0,0.0,RAIL,r.h))
+ set(scroll,c"setAutoresizingMask:",18)
+ keep(c"railScroll",scroll)
+ bare(scroll)
+ inset(scroll,TOP-RIM,EDGE)
+ let list = auto(Mac.frame(alloc(c"TernView"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,RAIL,10.0),0,0,0))
+ set(list,c"setWantsLayer:",1)
+ set(scroll,c"setDocumentView:",list)
+ keep(c"list",list)
+ keep(c"idle",many())
+ let c = msg(scroll,c"contentView")
+ set(c,c"setPostsBoundsChangedNotifications:",1)
+ listen(c,c"NSViewBoundsDidChangeNotification",c"railed:")
+ if get(c"thumbs")==0 {
+  let cache = fresh(c"NSCache")
+  set(cache,c"setTotalCostLimit:",16777216)
+  keep(c"thumbs",cache)
+ }
+}
+priv fn make_row() -> u64 needs { Mac } {
+ let v = tile(get(c"list"),box(0.0,0.0,SHEET_W+RIM*2.0,100.0),ROWS,SHEET,CELL_R)
+ let body = slab(layer(v),box(RIM,RIM,SHEET_W,100.0),0,0.0)
+ pin(v,c"body",body)
+ pin(v,c"ring",slab(body,box(0.0,0.0,1.0,1.0),0,8.0))
+ pin(v,c"base",slab(body,box(0.0,0.0,1.0,1.0),color(PAPER),3.0))
+ let pic = slab(body,box(0.0,0.0,1.0,1.0),0,3.0)
+ set(pic,c"setMasksToBounds:",1)
+ set(pic,c"setContentsGravity:",ns(c"resizeAspect"))
+ pin(v,c"pic",pic)
+ pin(v,c"words",words(v,ns(c""),0.0,50.0,SHEET_W+RIM*2.0,12.0,.Soft,5,1))
+ v
+}
+priv fn row_paint(v:u64) needs { Mac } {
+ let on = msg(v,c"tag")==ROWS+count_of(get(c"shown"))
+ let over = pinned(v,c"over")!=0
+ let ring = pinned(v,c"ring")
+ still()
+ set_real(ring,c"setBorderWidth:",if on || over { 2.0 } else { 0.0 })
+ set(ring,c"setBorderColor:",cg(if on { hue(.Ink) } else { hue(.Press) }))
+ settle()
+ let w = pinned(v,c"words")
+ set(w,c"setTextColor:",if on { hue(.Ink) } else { hue(.Soft) })
+ set(v,c"setAccessibilityValue:",number(bit(on)))
+}
+priv fn row_set(v:u64,i:u64,h:f64) needs { Mac } {
+ let p = page_at(i)
+ let s = page_size(p)
+ let sheet = sheet_box(s.x,s.y,h)
+ let flat = box(0.0,0.0,sheet.w,sheet.h)
+ pin(v,c"page",p)
+ set(v,c"setTag:",ROWS+i)
+ place(v,row_of(i,h))
+ still()
+ set_box(pinned(v,c"body"),c"setFrame:",sheet)
+ let base = pinned(v,c"base")
+ set_box(base,c"setFrame:",flat)
+ set_box(pinned(v,c"pic"),c"setFrame:",flat)
+ set_box(pinned(v,c"ring"),c"setFrame:",box(-5.0,-5.0,sheet.w+10.0,sheet.h+10.0))
+ cast(base,flat,3.0,5.0,3.0,if dark() { 0.4 } else { 0.13 })
+ set(pinned(v,c"pic"),c"setContents:",msg(get(c"thumbs"),c"objectForKey:",p))
+ settle()
+ let w = pinned(v,c"words")
+ set(w,c"setStringValue:",decimal(i+1))
+ place(w,box(0.0,label_top(RIM+sheet.h+17.0,12.0),SHEET_W+RIM*2.0,label_height(12.0)))
+ set(v,c"setAccessibilityLabel:",join(ns(c"Page "),decimal(i+1)))
+}
+// A page that was turned has a new shape in the same row.
+priv fn row_again(i:u64) needs { Mac } {
+ let list = get(c"list")
+ let v = if list==0 { 0 } else { msg(list,c"viewWithTag:",ROWS+i) }
+ if v!=0 { row_set(v,i,slot()); row_paint(v) }
+}
+priv fn rail_fill(reset:bool) needs { Mac } {
+ let list = get(c"list")
+ if list==0 || doc()==0 || yes(get(c"rail"),c"isHidden") || raised(c"filling") || raised(c"lifting") { return }
+ raise(c"filling",true)
+ let n = pages()
+ let h = slot()
+ let b = bounds_of(msg(get(c"railScroll"),c"contentView"))
+ let full = n.to_f64()*(h+LEAD)
+ if bounds_of(list).h!=full { place(list,box(0.0,0.0,RAIL,full)) }
+ let near = rows_near(b.y,b.h,h+LEAD,n)
+ let idle = get(c"idle")
+ let rows = auto(msg(msg(list,c"subviews"),c"copy"))
+ for j in 0..count(rows) {
+  let v = item(rows,j)
+  let t = msg(v,c"tag")
+  if reset || t<ROWS+near.at || t>=ROWS+near.at+near.len {
+   if count(idle)<32 { set(idle,c"addObject:",v) }
+   set(v,c"removeFromSuperview")
+  }
+ }
+ let missing = many()
+ for i in near.at..near.at+near.len {
+  let v = msg(list,c"viewWithTag:",ROWS+i)
+  if v==0 {
+   v=msg(idle,c"lastObject")
+   if v!=0 { let _ = msg(auto(msg(v,c"retain")),c"self"); set(idle,c"removeLastObject"); set(list,c"addSubview:",v) } else { v=make_row() }
+   pin(v,c"over",0)
+   row_set(v,i,h)
+  }
+  row_paint(v)
+  if msg(pinned(v,c"pic"),c"contents")==0 { set(missing,c"addObject:",pinned(v,c"page")) }
+ }
+ if count(missing)>0 {
+  let lane = lane_of(c"pictures",1)
+  set(lane,c"cancelAllOperations")
+  for j in 0..count(missing) {
+   let job = many()
+   set(job,c"addObject:",item(missing,j))
+   set(job,c"addObject:",get(c"thumbs"))
+   set(job,c"addObject:",scalar(h*2.0))
+   enqueue(lane,c"picture:",job)
+  }
+ }
+ raise(c"filling",false)
+}
+// Background thread. Nothing here may touch a view.
+priv fn picture(me:u64,job:u64) needs { Mac } {
+ let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
+ let p = item(job,0)
+ let cache = item(job,1)
+ // A page that has been deleted since then has nothing left to draw from.
+ if msg(cache,c"objectForKey:",p)==0 && msg(p,c"document")!=0 {
+  let im = Mac.pair(p,Mac.sel(c"thumbnailOfSize:forBox:"),SHEET_W*2.0,scalar_of(item(job,2)),1)
+  let image = msg(im,c"CGImageForProposedRect:context:hints:")
+  if image!=0 { set(cache,c"setObject:forKey:cost:",image,p,Mac.image_width(image)*Mac.image_height(image)*4) }
+ }
+ set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"pictured:"),p,0)
+ set(pool,c"drain")
+}
+priv fn pictured(p:u64) needs { Mac } {
+ let list = get(c"list")
+ let image = msg(get(c"thumbs"),c"objectForKey:",p)
+ if list==0 || image==0 { return }
+ let rows = msg(list,c"subviews")
+ for j in 0..count(rows) {
+  let v = item(rows,j)
+  let pic = pinned(v,c"pic")
+  if pinned(v,c"page")!=p || msg(pic,c"contents")==image { continue }
+  let first = msg(pic,c"contents")==0
+  still()
+  set(pic,c"setContents:",image)
+  settle()
+  if first { tween(pic,c"opacity",scalar(0.0),scalar(1.0),0.14) }
+ }
+}
+// A page that changed needs a new picture. The old one stays up until it is ready.
+priv fn redraw(p:u64) needs { Mac } {
+ let cache = get(c"thumbs")
+ if cache==0 || p==0 { return }
+ set(cache,c"removeObjectForKey:",p)
+ let job = many()
+ set(job,c"addObject:",p)
+ set(job,c"addObject:",cache)
+ set(job,c"addObject:",scalar(slot()*2.0))
+ enqueue(lane_of(c"pictures",1),c"picture:",job)
+}
+priv fn rail_scroll(y:f64) needs { Mac } {
+ let c = msg(get(c"railScroll"),c"contentView")
+ let b = bounds_of(c)
+ let r = Mac.turn_rect(c,Mac.sel(c"constrainBoundsRect:"),box(0.0,y,b.w,b.h),0)
+ let _ = Mac.pair(c,Mac.sel(c"setBoundsOrigin:"),0.0,r.y,0)
+}
+// Bring the current page's row into view, once, when the page changes. Never fight someone browsing the rail.
+priv fn rail_follow(i:u64) needs { Mac } {
+ let v = get(c"list")
+ if v==0 || yes(get(c"rail"),c"isHidden") { return }
+ if get(c"followed")!=0 && count_of(get(c"followed"))==i { return }
+ keep(c"followed",number(i))
+ let h = slot()
+ let row = row_of(i,h)
+ let full = pages().to_f64()*(h+LEAD)
+ if bounds_of(v).h!=full { place(v,box(0.0,0.0,RAIL,full)) }
+ let b = bounds_of(msg(get(c"railScroll"),c"contentView"))
+ if row.y<b.y+TOP-RIM { rail_scroll(row.y-TOP+RIM) }
+ else if row.y+row.h>b.y+b.h-EDGE { rail_scroll(row.y+row.h-b.h+EDGE) }
+}
+priv fn row_under(e:u64) -> u64 needs { Mac } {
+ let rail = get(c"rail")
+ if rail==0 || !within(rail,e) || spot(e,root()).y<HEAD { return 0 }
+ let rows = msg(get(c"list"),c"subviews")
+ for j in 0..count(rows) { if within(item(rows,j),e) { return item(rows,j) } }
+ 0
+}
+// Where a dragged sheet would land, given the pointer's distance from the top of the list.
+priv fn landing(y:f64,row:f64,n:u64) -> u64 {
+ if n==0 || y<=0.0 { return 0 }
+ let i = (y/row).to_u64()
+ if i>=n { n-1 } else { i }
+}
+priv fn make_way(from:u64,to:u64,row:f64) needs { Mac } {
+ let rows = msg(get(c"list"),c"subviews")
+ for j in 0..count(rows) {
+  let v = item(rows,j)
+  let i = msg(v,c"tag")-ROWS
+  if i==from { continue }
+  let dy:f64 = if from<to && i>from && i<=to { -row } else if to<from && i>=to && i<from { row } else { 0.0 }
+  if scalar_of(pinned(v,c"shift"))!=dy { pin(v,c"shift",scalar(dy)); glide(layer(v),c"transform.translation.y",dy) }
+ }
+}
+priv fn lift(v:u64,up:bool) needs { Mac } {
+ let body = pinned(v,c"body")
+ let base = pinned(v,c"base")
+ let r = Mac.rect(base,Mac.sel(c"bounds"),0)
+ set_real(layer(v),c"setZPosition:",if up { 5.0 } else { 0.0 })
+ cast(base,r,3.0,if up { 12.0 } else { 5.0 },if up { 9.0 } else { 3.0 },if dark() { 0.45 } else if up { 0.22 } else { 0.13 })
+ glide(body,c"transform.rotation.z",if up { 0.035 } else { 0.0 })
+ glide(body,c"transform.scale",if up { 1.04 } else { 1.0 })
+}
+// Click selects, drag reorders, Escape or leaving the rail puts the sheet back.
+priv fn rail_press(e:u64,v:u64) needs { Mac } {
+ let from = msg(v,c"tag")-ROWS
+ let list = get(c"list")
+ let n = pages()
+ let row = slot()+LEAD
+ let home = frame_of(v)
+ let grip = spot(e,v)
+ let start = spot(e,root())
+ let last = msg(e,c"retain")
+ let lifted = false
+ let target = from
+ let good = true
+ let events = Mac.cls(c"NSEvent")
+ let forever = msg(Mac.cls(c"NSDate"),c"distantFuture")
+ let mode = ns(c"NSEventTrackingRunLoopMode")
+ loop {
+  let next = msg(app(),c"nextEventMatchingMask:untilDate:inMode:dequeue:",66628,forever,mode,1)
+  let kind = msg(next,c"type")
+  if kind==10 { if msg(next,c"keyCode")==53 { good=false; break }; continue }
+  if kind==6 || kind==2 { set(last,c"release"); last=msg(next,c"retain") }
+  let at = spot(last,root())
+  if !lifted && kind==6 && ((at.y-start.y).abs()>4.0 || (at.x-start.x).abs()>6.0) && n>1 && yes(doc(),c"allowsDocumentAssembly") {
+   lifted=true
+   raise(c"lifting",true)
+   hover(v,false)
+   set(list,c"addSubview:",v)
+   lift(v,true)
+   set(msg(Mac.cls(c"NSCursor"),c"closedHandCursor"),c"push")
+   let _ = Mac.pair(events,Mac.sel(c"startPeriodicEventsAfterDelay:withPeriod:"),0.1,0.016,0)
+  }
+  if lifted {
+   let h = bounds_of(root()).h
+   let push:f64 = if at.y<TOP+18.0 { -9.0 } else if at.y>h-34.0 { 9.0 } else { 0.0 }
+   if push!=0.0 { raise(c"lifting",false); rail_scroll(bounds_of(msg(get(c"railScroll"),c"contentView")).y+push); raise(c"lifting",true) }
+   let p = spot(last,list)
+   place(v,box(home.x+(at.x-start.x)*0.35,p.y-grip.y,home.w,home.h))
+   good=at.x> -30.0 && at.x<RAIL+70.0 && at.y>0.0 && at.y<h
+   target=if good { landing(p.y,row,n) } else { from }
+   make_way(from,target,row)
+  }
+  if kind==2 { break }
+ }
+ set(last,c"release")
+ if !lifted { if good { go(from) }; return }
+ set(events,c"stopPeriodicEvents")
+ set(Mac.cls(c"NSCursor"),c"pop")
+ let left = frame_of(v)
+ let rows = msg(list,c"subviews")
+ let moved = good && target!=from
+ for j in 0..count(rows) {
+  let r = item(rows,j)
+  pin(r,c"shift",0)
+  still()
+  set(layer(r),c"removeAllAnimations")
+  set(layer(r),c"setValue:forKeyPath:",scalar(0.0),ns(c"transform.translation.y"))
+  settle()
+ }
+ let to = row_of(if moved { target } else { from },row-LEAD)
+ raise(c"lifting",false)
+ lift(v,false)
+ if moved {
+  let p = pinned(v,c"page")
+  edit(MOVE,p,number(target))
+  let seated = msg(list,c"viewWithTag:",ROWS+target)
+  if seated!=0 { tween(layer(seated),c"transform.translation.y",scalar(left.y-to.y),scalar(0.0),0.2) }
+ } else {
+  place(v,to)
+  tween(layer(v),c"transform.translation.y",scalar(left.y-to.y),scalar(0.0),0.2)
+  rail_fill(false)
+ }
+}
+test "short documents and overscroll never underflow" {
+ let top = rows_near(-120.0,700.0,200.0,3)
+ assert top.at==0 && top.len==3
+ assert rows_near(-900.0,700.0,200.0,3).len==0
+ assert rows_near(400.0,700.0,200.0,900).at==1
+}
+test "the rail stays bounded for a ten thousand page PDF" {
+ let deep = rows_near(1999000.0,772.0,200.0,10000)
+ assert deep.at==9994 && deep.at+deep.len==10000 && deep.len<9
+}
+test "sheets keep their proportions inside the slot" {
+ assert sheet_height(612.0,792.0)==145.0
+ let wide = sheet_box(960.0,540.0,145.0)
+ assert wide.w==SHEET_W && wide.h==63.0 && wide.x==RIM && wide.y==RIM
+ let tall = sheet_box(300.0,1200.0,145.0)
+ assert tall.h==145.0 && tall.w==36.0 && tall.x==RIM+38.0
+}
+test "a dragged sheet lands on a real page" {
+ assert landing(-40.0,183.0,3)==0 && landing(400.0,183.0,3)==2 && landing(90000.0,183.0,3)==2
+}

@@ -1,0 +1,297 @@
+namespace tern
+// Marks and notes. Select, let go, and the tools are beside the words: one click marks. There is one highlighter
+// and one pen. The bar itself has no colour, so nothing on it competes with the page.
+priv const NOTE_PAPER:str = "M1090 1675L600 1675Q325 1675 325 1400L325 600Q325 325 600 325L1400 325Q1675 325 1675 600L1675 1090Z"
+priv fn make_selection() needs { Mac } {
+ let v = card(root(),box(0.0,0.0,PAD*2.0+CELL*5.0+GAP,CARD))
+ keep(c"selection",v)
+ let x = PAD
+ for (icon,text,tag,key) in [(Icon.Marker,c"Highlight",9u64,c"⇧⌘H"),(Icon.Underline,c"Underline",10,c"⇧⌘U"),(Icon.Strike,c"Strike through",23,c"")] { let _ = cell(v,x,PAD,icon,text,tag,key); x+=CELL }
+ x+=GAP
+ let _ = cell(v,x,PAD,.Note,c"Add a note",11,c"⇧⌘N")
+ let _ = cell(v,x+CELL,PAD,.Copy,c"Copy",33,c"⌘C")
+ set(v,c"setHidden:",1)
+}
+// Beside the words, never on them: above the first line, or below the last when the header is in the way.
+priv fn beside(first:Box,last:Box,w:f64,h:f64,room:Box,left:f64) -> Box {
+ let x = hold(first.x+first.w/2.0-w/2.0,left+8.0,high(left+8.0,room.w-w-8.0))
+ let above = first.y-h-9.0
+ let below = last.y+last.h+9.0
+ let y = if above>=TOP-14.0 { above } else if below+h<=room.h-8.0 { below } else { hold(above,8.0,room.h-h-8.0) }
+ box(x.round(),y.round(),w,h)
+}
+priv fn paper_left() -> f64 needs { Mac } { if rail_open() { RAIL } else { 0.0 } }
+priv fn line_seat(line:u64) -> Box needs { Mac } {
+ let p = msg(msg(line,c"pages"),c"firstObject")
+ seat_of(Mac.rect(line,Mac.sel(c"boundsForPage:"),p),p)
+}
+priv fn has_words() -> bool needs { Mac } { doc()!=0 && length(msg(msg(pdf(),c"currentSelection"),c"string"))>0 }
+priv fn selection_bar() needs { Mac } {
+ let v = get(c"selection")
+ if v==0 { return }
+ if !has_words() || !yes(doc(),c"allowsCommenting") { set_hidden(c"selection",true); return }
+ let lines = msg(msg(pdf(),c"currentSelection"),c"selectionsByLine")
+ let n = count(lines)
+ if n==0 { return }
+ let size = bounds_of(v)
+ let room = bounds_of(root())
+ let first = line_seat(item(lines,0))
+ let last = line_seat(item(lines,n-1))
+ if last.y+last.h<TOP || first.y>room.h { set_hidden(c"selection",true); return }
+ let fresh_one = yes(v,c"isHidden")
+ place(v,beside(first,last,size.w,size.h,room,paper_left()))
+ if fresh_one { arrive(v,5.0) }
+}
+priv fn mark_kind(a:u64) -> u64 needs { Mac } {
+ let t = msg(a,c"type")
+ if same(t,c"Highlight") { 1 } else if same(t,c"Underline") { 2 } else if same(t,c"StrikeOut") { 3 } else if same(t,c"Text") { 4 } else { 0 }
+}
+// One mark per page, however many lines it covers, so erasing it is one action too.
+priv fn mark(kind:u64) needs { Mac } {
+ let sel = msg(pdf(),c"currentSelection")
+ let on = msg(sel,c"pages")
+ let lines = msg(sel,c"selectionsByLine")
+ for k in 0..count(on) {
+  let p = item(on,k)
+  let rects:Vec<Box> = []
+  for i in 0..count(lines) {
+   let line = item(lines,i)
+   if msg(msg(line,c"pages"),c"firstObject")!=p { continue }
+   let r = Mac.rect(line,Mac.sel(c"boundsForPage:"),p)
+   if r.w>0.5 && r.h>0.5 { rects.push(r) }
+  }
+  if rects.is_empty() { continue }
+  let all = hull(rects)
+  let name = if kind==1 { c"Highlight" } else if kind==2 { c"Underline" } else { c"StrikeOut" }
+  let a = auto(Mac.frame(alloc(c"PDFAnnotation"),Mac.sel(c"initWithBounds:forType:withProperties:"),all,ns(name),0,0))
+  let quads = many()
+  for r in rects {
+   let x = r.x-all.x
+   let y = r.y-all.y
+   for q in [Point{x:x,y:y+r.h},Point{x:x+r.w,y:y+r.h},Point{x:x,y:y},Point{x:x+r.w,y:y}] {
+    set(quads,c"addObject:",Mac.at_point(Mac.cls(c"NSValue"),Mac.sel(c"valueWithPoint:"),q,0))
+   }
+  }
+  set(a,c"setQuadrilateralPoints:",quads)
+  set(a,c"setColor:",color(if kind==1 { MARKER } else { COAL }))
+  edit(ATTACH,p,a)
+ }
+ set(pdf(),c"clearSelection")
+ set_hidden(c"selection",true)
+}
+priv fn hull(rects:[Box]) -> Box {
+ let a = rects[0]
+ let r = box(a.x,a.y,a.x+a.w,a.y+a.h)
+ for b in rects { r=box(low(r.x,b.x),low(r.y,b.y),high(r.w,b.x+b.w),high(r.h,b.y+b.h)) }
+ box(r.x,r.y,r.w-r.x,r.h-r.y)
+}
+// The marker: with words selected it marks them, without it stays in your hand until Escape.
+priv fn marker(on:bool) needs { Mac } {
+ raise(c"marking",on)
+ turn_on(get(c"markerCell"),on)
+ if on { toast(c"Drag over words to highlight them",c"",0) } else { toast_hide() }
+}
+priv fn mark_words(tag:u64) needs { Mac } {
+ if tag==9 && !has_words() { marker(!raised(c"marking")); return }
+ if !has_words() { toast(c"Select some words first",c"",0); return }
+ mark(match tag { 10 => 2, 23 => 3, _ => 1 })
+}
+// A mark that is already there: copy its words, or erase it.
+priv fn mark_bar(a:u64,p:u64) needs { Mac } {
+ remove(c"markBar")
+ let v = card(root(),box(0.0,0.0,PAD*2.0+CELL*2.0,CARD))
+ keep(c"markBar",v)
+ keep(c"marked",a)
+ keep(c"markedPage",p)
+ let _ = cell(v,PAD,PAD,.Copy,c"Copy the words",63)
+ let _ = cell(v,PAD+CELL,PAD,.Erase,c"Erase",64)
+ let r = seat_of(Mac.rect(a,Mac.sel(c"bounds"),0),p)
+ let size = bounds_of(v)
+ place(v,beside(r,r,size.w,size.h,bounds_of(root()),paper_left()))
+ arrive(v,5.0)
+}
+priv fn mark_words_of(a:u64,p:u64) -> u64 needs { Mac } { msg(Mac.at_words(p,Mac.sel(c"selectionForRect:"),Mac.rect(a,Mac.sel(c"bounds"),0)),c"string") }
+priv fn mark_act(tag:u64) needs { Mac } {
+ let a = get(c"marked")
+ let p = get(c"markedPage")
+ remove(c"markBar")
+ if a==0 || p==0 { return }
+ if tag==64 { edit(DETACH,p,a) } else { copy_text(mark_words_of(a,p)) }
+}
+priv fn copy_text(s:u64) needs { Mac } {
+ if length(s)==0 { return }
+ let board = msg(Mac.cls(c"NSPasteboard"),c"generalPasteboard")
+ set(board,c"clearContents")
+ set(board,c"setString:forType:",s,ns(c"public.utf8-plain-text"))
+ toast(c"Copied",c"",0)
+}
+// What sits under the pointer on the paper.
+@derive(Copy)
+priv struct Under { page:u64, mark:u64, at:Point }
+priv fn under(e:u64) -> Under needs { Mac } {
+ let q = spot(e,pdf())
+ let p = Mac.at_point(pdf(),Mac.sel(c"pageForPoint:nearest:"),q,0)
+ if p==0 { return Under{page:0,mark:0,at:q} }
+ let at = Mac.turn_point(pdf(),Mac.sel(c"convertPoint:toPage:"),q,p)
+ let a = Mac.at_point(p,Mac.sel(c"annotationAtPoint:"),at,0)
+ Under{page:p,mark:if mark_kind(a)>0 { a } else { 0 },at:at}
+}
+// Notes. The one on the page, the icon and the card you write on share a silhouette: pale paper, black pen, by
+// day and by night, like the page it lies on. Drawing happens on PDFKit's threads, so this touches nothing but
+// the context it is given.
+priv fn pen_hex(c:u64,hex:u64) needs { Mac } {
+ let r = (hex/65536).to_f64()/255.0
+ let g = ((hex/256)%256).to_f64()/255.0
+ let b = (hex%256).to_f64()/255.0
+ Mac.pen_color(c,r,g,b,1.0)
+ Mac.pen_line(c,r,g,b,1.0)
+}
+priv fn draw_note(a:u64,c:u64) needs { Mac } {
+ let r = Mac.rect(a,Mac.sel(c"bounds"),0)
+ Mac.pen_save(c)
+ Mac.pen_move(c,r.x,r.y+r.h)
+ Mac.pen_scale(c,r.w/20.0,-r.h/20.0)
+ Mac.pen_cap(c,1)
+ Mac.pen_join(c,1)
+ let paper = trace(NOTE_PAPER)
+ pen_hex(c,CHALK)
+ Mac.pen_path(c,paper)
+ Mac.pen_fill(c)
+ Mac.path_free(paper)
+ let line = trace(icon_line(.Note))
+ pen_hex(c,COAL)
+ Mac.pen_width(c,1.3)
+ Mac.pen_path(c,line)
+ Mac.pen_stroke(c)
+ Mac.path_free(line)
+ let fold = trace(icon_mass(.Note))
+ Mac.pen_path(c,fold)
+ Mac.pen_fill(c)
+ Mac.path_free(fold)
+ Mac.pen_restore(c)
+}
+priv const NOTE_W:f64 = 272.0
+priv const NOTE_H:f64 = 176.0
+// Where the chosen words are in the window: their first lines and the last one hold the whole outline.
+priv fn chosen_seat() -> Box needs { Mac } {
+ let lines = msg(msg(pdf(),c"currentSelection"),c"selectionsByLine")
+ let n = count(lines)
+ if n==0 { return box(0.0,0.0,0.0,0.0) }
+ let seats:Vec<Box> = [line_seat(item(lines,n-1))]
+ for i in 0..(if n<3 { n } else { 3 }) { seats.push(line_seat(item(lines,i))) }
+ hull(seats)
+}
+// A card that would hide the words it is about opens under them instead, or over them near the page bar.
+priv fn clear_of(v:Box,about:Box,top:f64,floor:f64) -> Box {
+ if about.w<=0.0 || apart(v,about) { return v }
+ let under = about.y+about.h+GAP
+ let over = about.y-v.h-GAP
+ box(v.x,(if under<=floor { under } else if over>=top { over } else { v.y }).round(),v.w,v.h)
+}
+priv fn note_card(p:u64,a:u64,r:Box) needs { Mac } {
+ note_close(true)
+ set_hidden(c"selection",true)
+ let seat = seat_of(r,p)
+ let room = bounds_of(root())
+ let x = if seat.x+seat.w+10.0+NOTE_W<=room.w-8.0 { seat.x+seat.w+10.0 } else { seat.x-NOTE_W-10.0 }
+ // Beside the words, and never over the page bar.
+ let floor = high(8.0,room.h-NOTE_H-CARD-EDGE-8.0)
+ let beside_pin = box(hold(x,paper_left()+8.0,room.w-NOTE_W-8.0).round(),hold(seat.y-14.0,TOP-10.0,floor).round(),NOTE_W,NOTE_H)
+ let v = card(root(),if a==0 { clear_of(beside_pin,chosen_seat(),TOP-10.0,floor) } else { beside_pin })
+ keep(c"note",v)
+ keep(c"noteMark",a)
+ keep(c"notePage",p)
+ keep(c"noteBox",scalar(r.x))
+ keep(c"noteTop",scalar(r.y))
+ let _ = words(v,join(ns(c"Page "),decimal(msg(doc(),c"indexForPage:",p)+1)),14.0,PAD+CELL/2.0,120.0,13.0,.Soft,5)
+ let _ = cell(v,NOTE_W-PAD-CELL,PAD,.Check,c"Keep this note",71,c"⌘↩")
+ if a!=0 { let _ = cell(v,NOTE_W-PAD-CELL*2.0,PAD,.Trash,c"Delete this note",72) }
+ let scroll = view(v,c"NSScrollView",box(11.0,PAD+CELL+2.0,NOTE_W-22.0,NOTE_H-PAD-CELL-14.0))
+ bare(scroll)
+ let t = auto(Mac.frame(alloc(c"NSTextView"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,NOTE_W-22.0,NOTE_H-PAD-CELL-14.0),0,0,0))
+ set(t,c"setRichText:",0)
+ set(t,c"setDrawsBackground:",0)
+ set(t,c"setFont:",font(15.0))
+ set(t,c"setTextColor:",hue(.Ink))
+ plain_pen(t)
+ set(t,c"setAllowsUndo:",1)
+ let _ = Mac.pair(t,Mac.sel(c"setMinSize:"),0.0,NOTE_H-PAD-CELL-14.0,0)
+ set(t,c"setVerticallyResizable:",1)
+ set(t,c"setAutoresizingMask:",2)
+ set(t,c"setAccessibilityLabel:",ns(c"Note"))
+ set(scroll,c"setDocumentView:",t)
+ keep(c"noteText",t)
+ if a!=0 && length(msg(a,c"contents"))>0 { set(t,c"setString:",msg(a,c"contents")) }
+ arrive(v,5.0)
+ set(win(),c"makeFirstResponder:",t)
+}
+// Leaving a note keeps what was written. An empty new note was never there, and one that was only read is
+// left exactly as it is.
+priv fn note_close(save:bool) needs { Mac } {
+ let v = get(c"note")
+ if v==0 { return }
+ let text = msg(msg(get(c"noteText"),c"string"),c"copy")
+ let a = get(c"noteMark")
+ let p = get(c"notePage")
+ let r = box(scalar_of(get(c"noteBox")),scalar_of(get(c"noteTop")),22.0,22.0)
+ for k in [c"noteText",c"noteMark",c"notePage",c"noteBox",c"noteTop"] { keep(k,0) }
+ set(win(),c"makeFirstResponder:",pdf())
+ set(msg(win(),c"undoManager"),c"removeAllActions")
+ remove(c"note")
+ if !save || p==0 { return }
+ if a!=0 && (yes(text,c"isEqualToString:",msg(a,c"contents")) || length(text)+length(msg(a,c"contents"))==0) { return }
+ let bare_text = msg(text,c"stringByTrimmingCharactersInSet:",msg(Mac.cls(c"NSCharacterSet"),c"whitespaceAndNewlineCharacterSet"))
+ if a==0 {
+  if length(bare_text)==0 { return }
+  let fresh_note = auto(Mac.frame(alloc(c"TernNote"),Mac.sel(c"initWithBounds:forType:withProperties:"),r,ns(c"Text"),0,0))
+  set(fresh_note,c"setContents:",text)
+  set(fresh_note,c"setColor:",color(CHALK))
+  edit(ATTACH,p,fresh_note)
+ } else if length(bare_text)==0 { edit(DETACH,p,a) }
+ else { edit(REWRITE,p,pair_of(a,text)) }
+}
+// A new note goes in the margin beside the words it is about, or beside the middle of what is on screen.
+priv fn note_new() needs { Mac } {
+ let p = page()
+ let around = Mac.rect(p,Mac.sel(c"boundsForBox:"),1)
+ let y = around.y+around.h/2.0
+ let lines = msg(msg(pdf(),c"currentSelection"),c"selectionsByLine")
+ if count(lines)>0 {
+  let line = item(lines,0)
+  p=msg(msg(line,c"pages"),c"firstObject")
+  around=Mac.rect(p,Mac.sel(c"boundsForBox:"),1)
+  let r = Mac.rect(line,Mac.sel(c"boundsForPage:"),p)
+  y=r.y+r.h/2.0
+ } else if get(c"event")!=0 {
+  y=under(get(c"event")).at.y
+ } else {
+  let r = bounds_of(root())
+  let q = Mac.turn_point(pdf(),Mac.sel(c"convertPoint:fromView:"),Point{x:paper_left()+20.0,y:TOP+(r.h-TOP-FOOT)*0.3},root())
+  y=Mac.turn_point(pdf(),Mac.sel(c"convertPoint:toPage:"),q,p).y
+ }
+ note_card(p,0,box(around.x+around.w-32.0,hold(y-11.0,around.y+8.0,around.y+around.h-30.0),22.0,22.0))
+}
+test "the bar sits beside the words and never on them" {
+ let room = box(0.0,0.0,1120.0,772.0)
+ let line = box(500.0,300.0,200.0,18.0)
+ let up = beside(line,line,282.0,46.0,room,172.0)
+ assert up.y+up.h<=line.y && up.x==459.0
+ let high_line = box(500.0,76.0,200.0,18.0)
+ let down = beside(high_line,high_line,282.0,46.0,room,172.0)
+ assert down.y>=high_line.y+high_line.h
+ assert beside(box(176.0,300.0,10.0,18.0),line,282.0,46.0,room,172.0).x==180.0
+}
+test "a note leaves the words it is about in sight" {
+ let v = box(760.0,300.0,272.0,176.0)
+ let under = clear_of(v,box(735.0,306.0,52.0,18.0),62.0,528.0)
+ assert under.x==760.0 && under.y==334.0
+ let over = clear_of(box(760.0,500.0,272.0,176.0),box(735.0,520.0,52.0,18.0),62.0,528.0)
+ assert over.y==334.0
+ assert clear_of(v,box(300.0,306.0,400.0,18.0),62.0,528.0).y==300.0
+ assert clear_of(v,box(735.0,80.0,300.0,620.0),62.0,528.0).y==300.0
+ assert clear_of(v,box(0.0,0.0,0.0,0.0),62.0,528.0).y==300.0
+}
+test "a mark's outline covers every line" {
+ let h = hull([box(10.0,50.0,100.0,12.0),box(4.0,36.0,60.0,12.0)])
+ assert h.x==4.0 && h.y==36.0 && h.w==106.0 && h.h==26.0
+}

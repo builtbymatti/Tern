@@ -1,0 +1,10 @@
+.DS_Store
+/node_modules/
+/native/.blood/
+/native/releases/
+*.zip
+
+# Local working documentation
+*.[mM][dD]
+*.[mM][aA][rR][kK][dD][oO][wW][nN]
+!/README.md

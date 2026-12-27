@@ -1,0 +1,9 @@
+Package {
+ name: "tern"
+ version: "0.4.0"
+ entry: "tern.main"
+ ffi: Ffi {
+  symbols: ["objc_*", "object_getClass", "sel_*", "class_*", "tern_*", "puts", "exit", "alarm", "CFAbsoluteTimeGetCurrent", "CFShow", "NSAccessibilityPostNotificationWithUserInfo", "CTFontManagerRegisterFontsForURL", "MTLCopyAllDevices", "CGPath*", "CGContext*", "CGBitmapContext*", "CGColorSpaceCreateDeviceRGB", "CFRelease", "CGImage*"]
+  macos: Link { frameworks: ["AppKit", "Foundation", "PDFKit", "QuartzCore", "CoreGraphics", "CoreFoundation", "CoreText", "Metal"], libs: ["objc"] }
+ }
+}

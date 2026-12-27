@@ -1,0 +1,125 @@
+namespace tern
+// One calm desk, real paper on it, cards above it. Everything that floats is a card, and every card holds
+// cells. The two radii are never chosen separately: outer = inner + the space between them.
+priv const PAD:f64 = 5.0
+priv const CELL:f64 = 36.0
+priv const CELL_R:f64 = 9.0
+priv const CARD:f64 = 46.0
+priv const CARD_R:f64 = 14.0
+priv const GAP:f64 = 10.0
+priv const HEAD:f64 = 52.0
+priv const TOP:f64 = 72.0
+priv const FOOT:f64 = 84.0
+priv const RAIL:f64 = 172.0
+priv const EDGE:f64 = 14.0
+priv const NARROW:f64 = 780.0
+@derive(Copy,Eq)
+priv enum Tone { Desk, Card, Ink, Soft, Faint, Press, On, OnInk }
+// Two colours, and after dark they trade places. Everything quieter is the same ink, only thinner, so there is
+// no third colour and no grey of its own. White belongs to the paper: a page is the brightest thing on screen.
+priv const COAL:u64 = 0x0c0b0a
+priv const CHALK:u64 = 0xedebe7
+priv const PAPER:u64 = 0xffffff
+// The one ink that is not the app's but the reader's. It exists only on a page, where someone marked words.
+priv const MARKER:u64 = 0xf7ec99
+priv fn dark() -> bool needs { Mac } { yes(msg(msg(app(),c"effectiveAppearance"),c"name"),c"containsString:",ns(c"Dark")) }
+priv fn color(value:u64,alpha:f64=1.0) -> u64 needs { Mac } {
+ Mac.four(Mac.cls(c"NSColor"),Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"),(value/65536).to_f64()/255.0,((value/256)%256).to_f64()/255.0,(value%256).to_f64()/255.0,alpha)
+}
+priv fn desk_hex(night:bool) -> u64 { if night { COAL } else { CHALK } }
+priv fn ink_hex(night:bool) -> u64 { if night { CHALK } else { COAL } }
+// There is one lamp and it hangs above. A card is nearer to it than the desk, by day and by night.
+priv fn card_hex(night:bool) -> u64 { if night { blend(COAL,CHALK,0.06) } else { blend(CHALK,PAPER,0.7) } }
+// The upper edge of a card. After dark it catches the lamp. By day it is the shade under its own lip.
+priv fn lip_hex(night:bool) -> u64 { if night { blend(card_hex(true),PAPER,0.13) } else { blend(card_hex(false),COAL,0.12) } }
+// A tooltip is ink by day. After dark ink is pale, and pale on white paper has no edge, so it is a raised card.
+priv fn tip_hex(night:bool) -> u64 { if night { blend(card_hex(true),CHALK,0.14) } else { COAL } }
+// Rounded channel by channel, a near-black can end up one step too red, and that already looks tinted. So green is
+// rounded, and red and blue keep their distance to it.
+priv fn blend(a:u64,b:u64,t:f64) -> u64 {
+ let green = between(a,b,256,t)
+ let red = hold(green.round()+(between(a,b,65536,t)-green).round(),0.0,255.0)
+ let blue = hold(green.round()+(between(a,b,1,t)-green).round(),0.0,255.0)
+ red.to_u64()*65536+green.round().to_u64()*256+blue.to_u64()
+}
+priv fn between(a:u64,b:u64,place:u64,t:f64) -> f64 { (a/place%256).to_f64()*(1.0-t)+(b/place%256).to_f64()*t }
+// How thin the ink is for words that can wait. Any thinner and small type stops being readable.
+priv const SOFT:f64 = 0.62
+// Three depths of ink on a page: a word that was found, a word that is chosen, and the one you are on.
+priv const FOUND:f64 = 0.11
+priv const CHOSEN:f64 = 0.2
+priv const CURRENT:f64 = 0.38
+priv fn on_paper(share:f64) -> u64 { blend(PAPER,COAL,share) }
+priv fn hue(t:Tone) -> u64 needs { Mac } {
+ let night = dark()
+ let ink = ink_hex(night)
+ match t {
+  .Desk => color(desk_hex(night)),
+  .Card => color(card_hex(night)),
+  .Ink => color(ink),
+  .Soft => color(ink,SOFT),
+  .Faint => color(ink,if night { 0.24 } else { 0.22 }),
+  .Press => color(ink,if night { 0.17 } else { 0.12 }),
+  .On => color(ink,if night { 0.14 } else { 0.09 }),
+  .OnInk => color(desk_hex(night)),
+ }
+}
+priv fn cg(c:u64) -> u64 needs { Mac } { msg(c,c"CGColor") }
+priv fn font(size:f64,weight:u64=4) -> u64 needs { Mac } {
+ let name = match weight { 6 => c"TernText-SemiBold", 5 => c"TernText-Medium", _ => c"TernText-Regular" }
+ let f = Mac.real_with(Mac.cls(c"NSFont"),Mac.sel(c"fontWithName:size:"),ns(name),size)
+ if f!=0 { return f }
+ Mac.real(Mac.cls(c"NSFont"),Mac.sel(c"systemFontOfSize:"),size)
+}
+// Tern Text sits its baseline 1.09 em below the top of a label and its capitals are 0.729 em tall.
+// Centering the capitals, not the line box, is what makes a word line up with the icon beside it.
+priv fn label_height(size:f64) -> f64 { (size*1.41).ceil() }
+priv fn label_top(center:f64,size:f64) -> f64 { center+size*0.3645-(size*1.09).round() }
+// Relative luminance and contrast, so legibility is a test and not an opinion.
+priv fn channel(v:u64) -> f64 { let c = v.to_f64()/255.0; if c<=0.03928 { c/12.92 } else { std.f64.pow((c+0.055)/1.055,2.4) } }
+priv fn luminance(hex:u64) -> f64 { 0.2126*channel(hex/65536)+0.7152*channel((hex/256)%256)+0.0722*channel(hex%256) }
+priv fn contrast(a:u64,b:u64) -> f64 { let x = luminance(a); let y = luminance(b); if x>y { (x+0.05)/(y+0.05) } else { (y+0.05)/(x+0.05) } }
+test "a card's corner is its cell's corner plus the space between them" {
+ assert CARD_R==CELL_R+PAD
+ assert CARD==CELL+PAD*2.0
+}
+test "two colours carry everything, day and night" {
+ for night in [false,true] {
+  let ink = ink_hex(night)
+  assert ink==desk_hex(!night)
+  for ground in [desk_hex(night),card_hex(night)] {
+   assert contrast(ink,ground)>=12.0
+   assert contrast(blend(ground,ink,SOFT),ground)>=4.5
+  }
+  // Raised means lighter, never darker, and the lip is the only edge a card has.
+  assert luminance(card_hex(night))>luminance(desk_hex(night))
+  assert contrast(lip_hex(night),card_hex(night))>=1.15
+ }
+ // A page is brighter than anything Tern puts around it.
+ assert luminance(card_hex(false))<luminance(PAPER)
+ // On paper and on the desk alike, a tooltip has to stand out and be read.
+ assert contrast(tip_hex(true),PAPER)>=7.0 && contrast(tip_hex(true),desk_hex(true))>=1.5
+ assert contrast(ink_hex(true),tip_hex(true))>=7.0
+ assert blend(0x000000,0xffffff,0.5)==0x808080 && blend(MARKER,COAL,0.0)==MARKER && blend(COAL,MARKER,1.0)==MARKER
+}
+test "no tone is tinted more than the two colours it is mixed from" {
+ for hex in [COAL,CHALK,card_hex(false),card_hex(true),lip_hex(false),lip_hex(true),tip_hex(true),on_paper(FOUND),on_paper(CHOSEN),on_paper(CURRENT)] {
+  let red = hex/65536
+  let green = hex/256%256
+  let blue = hex%256
+  assert red>=green && green>=blue
+  assert red-green<=green-blue && green-blue<=4
+ }
+}
+test "black words stay black on every tone a page can take" {
+ for share in [FOUND,CHOSEN,CURRENT] { assert contrast(0x000000,on_paper(share))>=7.0 }
+ assert contrast(COAL,MARKER)>=12.0
+ // What was found, what is chosen and where you are can be told apart, and from the bare page.
+ assert contrast(on_paper(FOUND),PAPER)>=1.2
+ assert contrast(on_paper(CHOSEN),PAPER)>=1.5
+ assert contrast(on_paper(CURRENT),on_paper(FOUND))>=1.5
+}
+test "capitals land on the center line" {
+ assert (label_top(26.0,14.0)-16.103).abs()<0.001
+ assert label_height(14.0)==20.0
+}

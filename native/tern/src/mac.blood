@@ -1,0 +1,168 @@
+namespace tern
+// Every crossing into AppKit, PDFKit, Core Animation and Core Graphics goes through this file.
+@repr(C) @derive(Copy)
+priv struct Box { x:f64, y:f64, w:f64, h:f64 }
+@repr(C) @derive(Copy)
+priv struct Point { x:f64, y:f64 }
+// An NSRange.
+@repr(C) @derive(Copy)
+priv struct Span { at:u64, len:u64 }
+@repr(C) @derive(Copy)
+priv struct Super { receiver:u64, parent:u64 }
+priv extern service Mac {
+ fn cls(name:std.ffi.CStr) -> u64 = "objc_getClass"
+ fn sel(name:std.ffi.CStr) -> u64 = "sel_registerName"
+ fn send(o:u64,s:u64,a:u64,b:u64,c:u64,d:u64) -> u64 = "objc_msgSend"
+ fn ask(o:u64,s:u64,a:u64,b:u64) -> u8 = "objc_msgSend"
+ fn text(o:u64,s:u64,a:std.ffi.CStr) -> u64 = "objc_msgSend"
+ fn frame(o:u64,s:u64,move r:Box,a:u64,b:u64,c:u64) -> u64 = "objc_msgSend"
+ fn rect(o:u64,s:u64,a:u64) -> Box = "objc_msgSend"
+ fn turn_rect(o:u64,s:u64,move r:Box,a:u64) -> Box = "objc_msgSend"
+ fn point(o:u64,s:u64,a:u64) -> Point = "objc_msgSend"
+ fn turn_point(o:u64,s:u64,move p:Point,a:u64) -> Point = "objc_msgSend"
+ fn at_point(o:u64,s:u64,move p:Point,a:u64) -> u64 = "objc_msgSend"
+ fn at_words(o:u64,s:u64,move r:Box) -> u64 = "objc_msgSend"
+ fn fit_rect(o:u64,s:u64,move r:Box) -> Point = "objc_msgSend"
+ fn pair(o:u64,s:u64,x:f64,y:f64,a:u64) -> u64 = "objc_msgSend"
+ fn span(o:u64,s:u64,a:u64) -> Span = "objc_msgSend"
+ fn real(o:u64,s:u64,n:f64) -> u64 = "objc_msgSend"
+ fn real_with(o:u64,s:u64,a:u64,n:f64) -> u64 = "objc_msgSend"
+ fn read_real(o:u64,s:u64) -> f64 = "objc_msgSend"
+ fn small(o:u64,s:u64,n:f32) = "objc_msgSend"
+ fn four(o:u64,s:u64,a:f64,b:f64,c:f64,d:f64) -> u64 = "objc_msgSend"
+ fn bezier(o:u64,s:u64,a:f32,b:f32,c:f32,d:f32) -> u64 = "objc_msgSend"
+ fn later(o:u64,s:u64,a:u64,b:u64,time:f64) = "objc_msgSend"
+ fn mouse(o:u64,s:u64,kind:u64,move at:Point,flags:u64,time:f64,window:u64,context:u64,number:u64,clicks:u64,pressure:f32) -> u64 = "objc_msgSend"
+ fn key(o:u64,s:u64,kind:u64,move at:Point,flags:u64,time:f64,window:u64,context:u64,chars:u64,plain:u64,again:u8,code:u16) -> u64 = "objc_msgSend"
+ fn forward(base:Super,s:u64,event:u64) = "objc_msgSendSuper"
+ fn forward_ask(base:Super,s:u64) -> u8 = "objc_msgSendSuper"
+ fn store(o:u64,key:u64,v:u64,mode:u64) = "objc_setAssociatedObject"
+ fn load(o:u64,key:u64) -> u64 = "objc_getAssociatedObject"
+ fn meta(o:u64) -> u64 = "object_getClass"
+ fn allocate(parent:u64,name:std.ffi.CStr,bytes:u64) -> u64 = "objc_allocateClassPair"
+ fn register(cls:u64) = "objc_registerClassPair"
+ fn now() -> f64 = "CFAbsoluteTimeGetCurrent"
+ fn stop(n:i32) = "exit"
+ fn alarm(seconds:u32) -> u32 = "alarm"
+ fn drivers() -> u64 = "MTLCopyAllDevices"
+ fn log(a:std.ffi.CStr) -> i32 = "puts"
+ fn print(o:u64) = "CFShow"
+ fn announce(o:u64,name:u64,info:u64) = "NSAccessibilityPostNotificationWithUserInfo"
+ fn register_font(url:u64,scope:u32,err:u64) -> u8 = "CTFontManagerRegisterFontsForURL"
+ fn path_new() -> u64 = "CGPathCreateMutable"
+ fn path_move(p:u64,t:u64,x:f64,y:f64) = "CGPathMoveToPoint"
+ fn path_line(p:u64,t:u64,x:f64,y:f64) = "CGPathAddLineToPoint"
+ fn path_quad(p:u64,t:u64,a:f64,b:f64,x:f64,y:f64) = "CGPathAddQuadCurveToPoint"
+ fn path_curve(p:u64,t:u64,a:f64,b:f64,c:f64,d:f64,x:f64,y:f64) = "CGPathAddCurveToPoint"
+ fn path_close(p:u64) = "CGPathCloseSubpath"
+ fn path_round(move r:Box,w:f64,h:f64,t:u64) -> u64 = "CGPathCreateWithRoundedRect"
+ fn path_free(p:u64) = "CGPathRelease"
+ fn pen_save(c:u64) = "CGContextSaveGState"
+ fn pen_restore(c:u64) = "CGContextRestoreGState"
+ fn pen_move(c:u64,x:f64,y:f64) = "CGContextTranslateCTM"
+ fn pen_scale(c:u64,x:f64,y:f64) = "CGContextScaleCTM"
+ fn pen_color(c:u64,r:f64,g:f64,b:f64,a:f64) = "CGContextSetRGBFillColor"
+ fn pen_path(c:u64,p:u64) = "CGContextAddPath"
+ fn pen_fill(c:u64) = "CGContextFillPath"
+ fn pen_line(c:u64,r:f64,g:f64,b:f64,a:f64) = "CGContextSetRGBStrokeColor"
+ fn pen_width(c:u64,w:f64) = "CGContextSetLineWidth"
+ fn pen_cap(c:u64,kind:i32) = "CGContextSetLineCap"
+ fn pen_join(c:u64,kind:i32) = "CGContextSetLineJoin"
+ fn pen_stroke(c:u64) = "CGContextStrokePath"
+ fn pen_rect(c:u64,move r:Box) = "CGContextFillRect"
+ fn canvas(data:u64,w:u64,h:u64,bits:u64,row:u64,space:u64,info:u32) -> u64 = "CGBitmapContextCreate"
+ fn canvas_image(c:u64) -> u64 = "CGBitmapContextCreateImage"
+ fn rgb() -> u64 = "CGColorSpaceCreateDeviceRGB"
+ fn let_go(o:u64) = "CFRelease"
+ fn image_width(i:u64) -> u64 = "CGImageGetWidth"
+ fn image_height(i:u64) -> u64 = "CGImageGetHeight"
+ fn matrix(o:u64,s:u64,move value:Matrix) -> u64 = "objc_msgSend"
+ // The text kernels, handed raw buffers. See text.blood.
+ fn fold(src:u64,n:u64,out:u64,room:u64,map:u64,places:u64) -> u64 = "tern_fold"
+ fn collect(hay:u64,n:u64,needle:u64,m:u64,map:u64,places:u64,page:u64,out:u64,room:u64) -> u64 = "tern_collect"
+ fn seek(hits:u64,n:u64,page:u64) -> u64 = "tern_seek"
+ fn peek(from:u64,n:u64,i:u64) -> u64 = "tern_peek"
+ // Method bodies implemented in Blood, one per calling shape.
+ @c_symbol("tern_action") fn action() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
+ fn add(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64) -> ()>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_answer") fn answer() -> std.ffi.CFn<fn(u64,u64,u64,u64,u64) -> u64>
+ fn add_answer(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64,u64,u64) -> u64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_true") fn truth() -> std.ffi.CFn<fn(u64,u64) -> u64>
+ fn add_true(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64) -> u64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_focus") fn focus() -> std.ffi.CFn<fn(u64,u64) -> u64>
+ @c_symbol("tern_ghost") fn ghost() -> std.ffi.CFn<fn(u64,u64,move Point) -> u64>
+ fn add_ghost(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Point) -> u64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_measure") fn measure() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> f64>
+ fn add_measure(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64,u64) -> f64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_draw") fn draw() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>
+ fn add_draw(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_rest") fn rest() -> std.ffi.CFn<fn(u64,u64,move Box) -> Box>
+ fn swap_rest(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Box) -> Box>,enc:std.ffi.CStr) -> u64 = "class_replaceMethod"
+ @c_symbol("tern_work") fn work() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
+}
+priv fn msg(o:u64,s:std.ffi.CStr,a:u64=0,b:u64=0,c:u64=0,d:u64=0) -> u64 needs { Mac } { Mac.send(o,Mac.sel(s),a,b,c,d) }
+priv fn set(o:u64,s:std.ffi.CStr,a:u64=0,b:u64=0,c:u64=0,d:u64=0) needs { Mac } { let _ = msg(o,s,a,b,c,d) }
+priv fn yes(o:u64,s:std.ffi.CStr,a:u64=0,b:u64=0) -> bool needs { Mac } { o!=0 && Mac.ask(o,Mac.sel(s),a,b)!=0 }
+priv fn bit(on:bool) -> u64 { if on { 1u64 } else { 0u64 } }
+priv fn ns(s:std.ffi.CStr) -> u64 needs { Mac } { Mac.text(Mac.cls(c"NSString"),Mac.sel(c"stringWithUTF8String:"),s) }
+priv fn alloc(name:std.ffi.CStr) -> u64 needs { Mac } { msg(Mac.cls(name),c"alloc") }
+priv fn auto(o:u64) -> u64 needs { Mac } { msg(o,c"autorelease") }
+priv fn fresh(name:std.ffi.CStr) -> u64 needs { Mac } { auto(msg(Mac.cls(name),c"new")) }
+priv fn app() -> u64 needs { Mac } { msg(Mac.cls(c"NSApplication"),c"sharedApplication") }
+priv fn ctl() -> u64 needs { Mac } { msg(app(),c"delegate") }
+// Objects hang off their owner. `keep` and `get` are the app's own drawer, on the delegate.
+priv fn pin(o:u64,k:std.ffi.CStr,v:u64) needs { Mac } { Mac.store(o,Mac.sel(k),v,1) }
+priv fn pinned(o:u64,k:std.ffi.CStr) -> u64 needs { Mac } { if o==0 { 0 } else { Mac.load(o,Mac.sel(k)) } }
+priv fn keep(k:std.ffi.CStr,v:u64) needs { Mac } { pin(ctl(),k,v) }
+priv fn get(k:std.ffi.CStr) -> u64 needs { Mac } { pinned(ctl(),k) }
+priv fn raise(k:std.ffi.CStr,on:bool) needs { Mac } { keep(k,if on { number(1) } else { 0u64 }) }
+priv fn raised(k:std.ffi.CStr) -> bool needs { Mac } { get(k)!=0 }
+priv fn number(v:u64) -> u64 needs { Mac } { msg(Mac.cls(c"NSNumber"),c"numberWithUnsignedInteger:",v) }
+priv fn count_of(o:u64) -> u64 needs { Mac } { if o==0 { 0 } else { msg(o,c"unsignedIntegerValue") } }
+priv fn scalar(v:f64) -> u64 needs { Mac } { Mac.real(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithDouble:"),v) }
+priv fn scalar_of(o:u64) -> f64 needs { Mac } { if o==0 { 0.0 } else { Mac.read_real(o,Mac.sel(c"doubleValue")) } }
+priv fn real(o:u64,s:std.ffi.CStr) -> f64 needs { Mac } { if o==0 { 0.0 } else { Mac.read_real(o,Mac.sel(s)) } }
+priv fn set_real(o:u64,s:std.ffi.CStr,v:f64) needs { Mac } { let _ = Mac.real(o,Mac.sel(s),v) }
+priv fn box(x:f64,y:f64,w:f64,h:f64) -> Box { Box{x:x,y:y,w:w,h:h} }
+priv fn frame_of(v:u64) -> Box needs { Mac } { if v==0 { box(0.0,0.0,0.0,0.0) } else { Mac.rect(v,Mac.sel(c"frame"),0) } }
+priv fn bounds_of(v:u64) -> Box needs { Mac } { if v==0 { box(0.0,0.0,0.0,0.0) } else { Mac.rect(v,Mac.sel(c"bounds"),0) } }
+priv fn set_box(o:u64,s:std.ffi.CStr,r:Box) needs { Mac } { let _ = Mac.frame(o,Mac.sel(s),r,0,0,0) }
+priv fn place(v:u64,r:Box) needs { Mac } { set_box(v,c"setFrame:",r) }
+priv fn inside(r:Box,p:Point) -> bool { p.x>=r.x && p.y>=r.y && p.x<r.x+r.w && p.y<r.y+r.h }
+priv fn apart(a:Box,b:Box) -> bool { a.x>=b.x+b.w || a.x+a.w<=b.x || a.y>=b.y+b.h || a.y+a.h<=b.y }
+priv fn low(a:f64,b:f64) -> f64 { if a<b { a } else { b } }
+priv fn high(a:f64,b:f64) -> f64 { if a>b { a } else { b } }
+priv fn hold(v:f64,floor:f64,ceiling:f64) -> f64 { high(floor,low(v,ceiling)) }
+priv fn same(a:u64,b:std.ffi.CStr) -> bool needs { Mac } { yes(a,c"isEqualToString:",ns(b)) }
+priv fn is_a(o:u64,name:std.ffi.CStr) -> bool needs { Mac } { yes(o,c"isKindOfClass:",Mac.cls(name)) }
+priv fn join(a:u64,b:u64) -> u64 needs { Mac } { msg(a,c"stringByAppendingString:",b) }
+priv fn decimal(n:u64) -> u64 needs { Mac } { msg(number(n),c"stringValue") }
+priv fn length(s:u64) -> u64 needs { Mac } { if s==0 { 0 } else { msg(s,c"length") } }
+priv fn many() -> u64 needs { Mac } { msg(Mac.cls(c"NSMutableArray"),c"array") }
+priv fn one(o:u64) -> u64 needs { Mac } { msg(Mac.cls(c"NSArray"),c"arrayWithObject:",o) }
+priv fn item(list:u64,i:u64) -> u64 needs { Mac } { msg(list,c"objectAtIndex:",i) }
+priv fn count(list:u64) -> u64 needs { Mac } { if list==0 { 0 } else { msg(list,c"count") } }
+priv fn after(delay:f64,s:std.ffi.CStr,arg:u64) needs { Mac } { Mac.later(ctl(),Mac.sel(c"performSelector:withObject:afterDelay:"),Mac.sel(s),arg,delay) }
+priv fn forget(s:std.ffi.CStr,arg:u64) needs { Mac } { set(Mac.cls(c"NSObject"),c"cancelPreviousPerformRequestsWithTarget:selector:object:",ctl(),Mac.sel(s),arg) }
+// Settings, or while the app checks itself a drawer that is never written to disk.
+priv fn defaults() -> u64 needs { Mac } { let own = get(c"drawer"); if own!=0 { own } else { msg(Mac.cls(c"NSUserDefaults"),c"standardUserDefaults") } }
+priv fn pref(k:std.ffi.CStr) -> u64 needs { Mac } { let v = msg(defaults(),c"objectForKey:",ns(k)); if v==0 { 0 } else { msg(v,c"integerValue") } }
+priv fn save_pref(k:std.ffi.CStr,v:u64) needs { Mac } { set(defaults(),c"setObject:forKey:",number(v),ns(k)) }
+// Work that must not hold up the window. A lane is made when it is first needed, and it is so many jobs wide.
+priv fn lane_of(k:std.ffi.CStr,wide:u64) -> u64 needs { Mac } {
+ if get(k)==0 {
+  let q = fresh(c"NSOperationQueue")
+  set(q,c"setMaxConcurrentOperationCount:",wide)
+  set(q,c"setQualityOfService:",25)
+  keep(k,q)
+ }
+ get(k)
+}
+priv fn enqueue(lane:u64,s:std.ffi.CStr,arg:u64) needs { Mac } {
+ set(lane,c"addOperation:",auto(msg(alloc(c"NSInvocationOperation"),c"initWithTarget:selector:object:",ctl(),Mac.sel(s),arg)))
+}
+// A file that travels inside the app.
+priv fn resource(name:std.ffi.CStr,kind:std.ffi.CStr) -> u64 needs { Mac } { msg(msg(Mac.cls(c"NSBundle"),c"mainBundle"),c"URLForResource:withExtension:",ns(name),ns(kind)) }
+priv fn listen(o:u64,name:std.ffi.CStr,s:std.ffi.CStr) needs { Mac } {
+ set(msg(Mac.cls(c"NSNotificationCenter"),c"defaultCenter"),c"addObserver:selector:name:object:",ctl(),Mac.sel(s),ns(name),o)
+}

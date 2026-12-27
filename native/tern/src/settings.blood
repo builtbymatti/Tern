@@ -1,0 +1,129 @@
+namespace tern
+// Settings live in a card under their icon. Every choice applies at once, behind the card, so it can be
+// judged on the real page.
+priv const SET_W:f64 = 316.0
+priv const SET_H:f64 = 285.0
+// An app icon fills a cell of its own, the ring around it included.
+priv const ICON:f64 = 46.0
+priv fn heading(host:u64,text:std.ffi.CStr,y:f64) needs { Mac } { let _ = words(host,ns(text),PAD+9.0,y,SET_W-40.0,13.0,.Soft,5) }
+priv fn choice(host:u64,x:f64,y:f64,w:f64,h:f64,text:std.ffi.CStr,k:std.ffi.CStr,index:u64,base:u64) -> u64 needs { Mac } {
+ let v = tile(host,box(x,y,w,h),base+index,CHOICE)
+ set(v,c"setAccessibilityLabel:",ns(text))
+ pin(v,c"picks",number(1))
+ pin(v,c"words",words(v,ns(text),2.0,if h>CELL { h-16.0 } else { h/2.0 },w-4.0,13.0,.Ink,5,1))
+ turn_on(v,pref(k)==index)
+ paint(v,false)
+ v
+}
+// A drawing of the real thing: sheets, the way they will lie on the desk.
+priv fn little_pages(v:u64,w:f64,index:u64) needs { Mac } {
+ let c = w/2.0
+ let fill = if pref(c"Layout")==index { hue(.OnInk) } else { hue(.Soft) }
+ let sheets:Vec<Box> = match index { 1 => [box(c-8.0,11.0,16.0,24.0)], 2 => [box(c-15.5,12.5,14.5,21.0),box(c+1.0,12.5,14.5,21.0)], _ => [box(c-8.0,11.0,16.0,11.0),box(c-8.0,24.0,16.0,11.0)] }
+ for r in sheets { let _ = slab(layer(v),r,fill,2.5) }
+}
+// Tern's own icon. The colourful one is the one it comes with. The other two are the same bird in the app's two
+// colours, and they are laid over it.
+// The settings show all three from one small strip, drawn at this very size. The real icons are only read when one
+// of them is put on.
+priv fn icon_strip() -> u64 needs { Mac } {
+ if get(c"icons")==0 { keep(c"icons",msg(Mac.cls(c"NSBitmapImageRep"),c"imageRepWithContentsOfURL:",resource(c"Icons",c"png"))) }
+ msg(get(c"icons"),c"CGImage")
+}
+priv fn icon_choice(host:u64,x:f64,y:f64,name:std.ffi.CStr,n:u64) needs { Mac } {
+ let v = tile(host,box(x,y,ICON,ICON),140+n,CHOICE,CARD_R)
+ set(v,c"setAccessibilityLabel:",join(ns(c"App icon: "),ns(name)))
+ let pic = slab(layer(v),box(0.0,0.0,ICON,ICON),0,0.0)
+ set(pic,c"setContents:",icon_strip())
+ set_box(pic,c"setContentsRect:",box(n.to_f64()/3.0,0.0,1.0/3.0,1.0))
+ pin(v,c"pic",pic)
+ pin(v,c"hoop",drawn(layer(v),HOOP,ICON,2.0))
+ turn_on(v,pref(c"Icon")==n)
+}
+priv fn icon_picture(n:u64) -> u64 needs { Mac } {
+ if n==0 { 0 } else { auto(msg(alloc(c"NSImage"),c"initWithContentsOfURL:",resource(if n==1 { c"TernBlack" } else { c"TernWhite" },c"icns"))) }
+}
+// The Dock takes a picture at once and keeps it while Tern runs. Finder, and the Dock once Tern has quit, read it
+// from the app on disk. Writing it there takes several frames, so that has a lane of its own. Where the app cannot
+// be changed, as on a disk image, only the first part happens.
+priv fn icon_apply() needs { Mac } {
+ let n = pref(c"Icon")
+ enqueue(lane_of(c"iconLane",1),c"lay:",number(n))
+ // The original is drawn by macOS, from the app, once nothing lies over it any more.
+ if n==0 { icon_wait() }
+ set(app(),c"setApplicationIconImage:",if n==0 { msg(msg(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"iconForFile:",icon_home()) } else { icon_picture(n) })
+}
+priv fn icon_lay(n:u64) needs { Mac } { set(msg(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"setIcon:forFile:options:",icon_picture(n),icon_home()) }
+// Tern does not quit in the middle of writing its icon.
+priv fn icon_wait() needs { Mac } { set(get(c"iconLane"),c"waitUntilAllOperationsAreFinished") }
+priv fn icon_home() -> u64 needs { Mac } { let own = get(c"iconHome"); if own!=0 { own } else { msg(msg(Mac.cls(c"NSBundle"),c"mainBundle"),c"bundlePath") } }
+// An update brings the original icon along, and then the choice has to be put on again.
+priv fn icon_gone() -> bool needs { Mac } { !yes(msg(Mac.cls(c"NSFileManager"),c"defaultManager"),c"fileExistsAtPath:",join(icon_home(),ns(c"/Icon\r"))) }
+// The icon the card belongs to: in the header, or on the desk.
+priv fn settings_cell() -> u64 needs { Mac } { get(if doc()!=0 { c"settingsCell" } else { c"homeSettings" }) }
+priv fn settings_open() needs { Mac } {
+ if get(c"settings")!=0 { settings_close(); return }
+ let room = bounds_of(root())
+ let v = card(root(),menu_seat(seat(settings_cell()),SET_W,SET_H,room,true),CARD_R)
+ keep(c"settings",v)
+ set(v,c"setAccessibilityLabel:",ns(c"Settings"))
+ settings_fill()
+ turn_on(settings_cell(),true)
+ arrive(v,-6.0)
+}
+priv fn settings_close() needs { Mac } { remove(c"settings"); turn_on(settings_cell(),false) }
+priv fn settings_fill() needs { Mac } {
+ let v = get(c"settings")
+ let w = (SET_W-PAD*2.0-8.0)/3.0
+ let step = w+4.0
+ heading(v,c"Appearance",22.0)
+ let _ = choice(v,PAD,38.0,w,CELL,c"System",c"Theme",0,100)
+ let _ = choice(v,PAD+step,38.0,w,CELL,c"Light",c"Theme",1,100)
+ let _ = choice(v,PAD+step*2.0,38.0,w,CELL,c"Dark",c"Theme",2,100)
+ heading(v,c"Pages",96.0)
+ for (i,name) in [(0u64,c"Scroll"),(1u64,c"Single"),(2u64,c"Two up")] { little_pages(choice(v,PAD+step*i.to_f64(),112.0,w,66.0,name,c"Layout",i,110),w,i) }
+ // One switch, drawn on the same grid as everything else.
+ let on = pref(c"Compact")==0
+ let s = tile(v,box(PAD,188.0,SET_W-PAD*2.0,CELL),120,QUIET)
+ set(s,c"setAccessibilityLabel:",ns(c"Space between pages"))
+ // One page at a time has no space between pages.
+ set(s,c"setEnabled:",bit(pref(c"Layout")!=1))
+ set(s,c"setAccessibilityValue:",number(bit(on)))
+ let _ = words(s,ns(c"Space between pages"),9.0,CELL/2.0,200.0,14.0)
+ let track = slab(layer(s),box(SET_W-PAD*2.0-47.0,7.0,38.0,22.0),if on { hue(.Ink) } else { hue(.Faint) },8.0)
+ let knob = slab(track,box(if on { 19.0 } else { 3.0 },3.0,16.0,16.0),if on { hue(.OnInk) } else if dark() { hue(.Ink) } else { hue(.Card) },5.0)
+ if !dark() { cast(knob,box(0.0,0.0,16.0,16.0),5.0,2.0,1.0,0.2) }
+ paint(s,false)
+ // The tiles, not their cells, end where the switch above them ends, and keep that distance to the lower edge too.
+ // There is room between them for one icon's ring beside the keyboard's ring around the next.
+ let y = SET_H-9.5-ICON
+ let _ = words(v,ns(c"App icon"),PAD+9.0,y+ICON/2.0,120.0,14.0)
+ for (i,name) in [(0u64,c"Color"),(1u64,c"Black"),(2u64,c"White")] { icon_choice(v,SET_W-9.5-ICON-(2-i).to_f64()*(ICON+6.0),y,name,i) }
+}
+priv fn choose(tag:u64) needs { Mac } {
+ if tag>=140 {
+  save_pref(c"Icon",tag-140)
+  for i in 0..3 { turn_on(msg(get(c"settings"),c"viewWithTag:",140+i),140+i==tag) }
+  // The ring moves first, then the Dock is told.
+  after(0.0,c"icon:",0)
+  return
+ }
+ if tag>=120 { save_pref(c"Compact",1-pref(c"Compact")) }
+ else if tag>=110 { save_pref(c"Layout",tag-110) }
+ else { save_pref(c"Theme",tag-100) }
+ if tag>=110 { apply_layout(); settings_again() } else { restyle() }
+}
+// Rebuilt in place with the new colours, without replaying its entrance.
+priv fn settings_again() needs { Mac } {
+ let v = get(c"settings")
+ if v==0 { return }
+ let r = frame_of(v)
+ let on = focused()
+ let again = if on==0 { 0 } else { msg(on,c"tag") }
+ remove(c"settings")
+ let fresh_card = card(root(),r,CARD_R)
+ keep(c"settings",fresh_card)
+ settings_fill()
+ turn_on(settings_cell(),true)
+ if again!=0 { focus(msg(fresh_card,c"viewWithTag:",again)) }
+}

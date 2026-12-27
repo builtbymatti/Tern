@@ -1,0 +1,702 @@
+namespace tern
+// `Tern.app/Contents/MacOS/Tern --verify` runs the real app on the bundled sample and checks it from the
+// inside: real frames, real hit tests, real key and mouse events, real files. The window stays behind
+// everything else, settings live in memory, and the files it writes are removed again.
+priv fn check(ok:bool,what:std.ffi.CStr) needs { Mac } {
+ keep(c"checked",number(count_of(get(c"checked"))+1))
+ if ok { return }
+ keep(c"failed",number(count_of(get(c"failed"))+1))
+ let at = get(c"where")
+ Mac.print(join(join(ns(c"FAIL  "),ns(what)),if at==0 { ns(c"") } else { join(ns(c"  @ "),at) }))
+}
+priv fn place_name(s:u64) needs { Mac } { keep(c"where",s) }
+priv fn near(a:f64,b:f64) -> bool { (a-b).abs()<=0.75 }
+priv fn pump(seconds:f64=0.03) needs { Mac } {
+ set(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runUntilDate:",Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),seconds))
+}
+priv fn stroke(code:u64,flags:u64=0,chars:std.ffi.CStr=c"") -> u64 needs { Mac } {
+ Mac.key(Mac.cls(c"NSEvent"),Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),10,Point{x:0.0,y:0.0},flags,Mac.now(),msg(win(),c"windowNumber"),0,ns(chars),ns(chars),0,code.to_u16())
+}
+priv fn mouse(kind:u64,x:f64,y:f64) -> u64 needs { Mac } {
+ let q = Mac.turn_point(root(),Mac.sel(c"convertPoint:toView:"),Point{x:x,y:y},0)
+ Mac.mouse(Mac.cls(c"NSEvent"),Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),kind,q,0,Mac.now(),msg(win(),c"windowNumber"),0,0,1,1.0)
+}
+priv fn queue(e:u64) needs { Mac } { set(app(),c"postEvent:atStart:",e,0) }
+priv fn walk(host:u64,out:u64) needs { Mac } {
+ if host==0 || yes(host,c"isHidden") { return }
+ if is_a(host,c"TernButton") { set(out,c"addObject:",host); return }
+ let all = msg(host,c"subviews")
+ for i in 0..count(all) { walk(item(all,i),out) }
+}
+priv fn cells_of(host:u64) -> u64 needs { Mac } { let out = many(); walk(host,out); out }
+// Real clicks, sent through the window: in the middle and just inside each edge. For the time of the check a
+// cell only notes that it was pressed.
+priv fn answers_everywhere(v:u64) -> bool needs { Mac } {
+ let r = seat(v)
+ let good = true
+ set(v,c"setAction:",Mac.sel(c"witness:"))
+ for p in [Point{x:r.w/2.0,y:r.h/2.0},Point{x:3.0,y:r.h/2.0},Point{x:r.w-3.0,y:r.h/2.0},Point{x:r.w/2.0,y:2.0},Point{x:r.w/2.0,y:r.h-2.0}] {
+  keep(c"pressed",0)
+  queue(mouse(2,r.x+p.x,r.y+p.y))
+  set(win(),c"sendEvent:",mouse(1,r.x+p.x,r.y+p.y))
+  if get(c"pressed")!=v { good=false; drain() }
+ }
+ set(v,c"setAction:",Mac.sel(c"action:"))
+ good
+}
+// Whatever nobody took out of the queue.
+priv fn drain() needs { Mac } { while msg(app(),c"nextEventMatchingMask:untilDate:inMode:dequeue:",1094,0,ns(c"kCFRunLoopDefaultMode"),1)!=0 {} }
+// Off-black, off-white and nothing else. Whatever Tern draws is looked at layer by layer and label by label. The
+// paper is left out, because what lies on a page belongs to the reader.
+priv fn colourless(c:u64) -> bool needs { Mac } {
+ let srgb = msg(Mac.cls(c"NSColorSpace"),c"sRGBColorSpace")
+ let n = if c==0 { 0 } else { msg(msg(Mac.cls(c"NSColor"),c"colorWithCGColor:",c),c"colorUsingColorSpace:",srgb) }
+ if n==0 { return true }
+ let r = real(n,c"redComponent")
+ let g = real(n,c"greenComponent")
+ let b = real(n,c"blueComponent")
+ high(r,high(g,b))-low(r,low(g,b))<=0.03
+}
+priv fn plain_layer(l:u64) -> bool needs { Mac } {
+ for k in [c"backgroundColor",c"borderColor",c"shadowColor"] { if !colourless(msg(l,k)) { return false } }
+ if is_a(l,c"CAShapeLayer") { for k in [c"fillColor",c"strokeColor"] { if !colourless(msg(l,k)) { return false } } }
+ if is_a(l,c"CAGradientLayer") { let all = msg(l,c"colors"); for i in 0..count(all) { if !colourless(item(all,i)) { return false } } }
+ let all = msg(l,c"sublayers")
+ for i in 0..count(all) { if !plain_layer(item(all,i)) { return false } }
+ true
+}
+priv fn plain_words(v:u64) -> bool needs { Mac } {
+ if (is_a(v,c"NSTextField") || is_a(v,c"NSTextView")) && !colourless(cg(msg(v,c"textColor"))) { return false }
+ if is_a(v,c"NSTextView") {
+  let picked = msg(msg(v,c"selectedTextAttributes"),c"objectForKey:",ns(c"NSBackgroundColor"))
+  if !colourless(cg(msg(v,c"insertionPointColor"))) || !colourless(cg(picked)) { return false }
+ }
+ let all = msg(v,c"subviews")
+ for i in 0..count(all) { if !plain_words(item(all,i)) { return false } }
+ true
+}
+priv fn check_cells(host:u64) needs { Mac } {
+ check(plain_layer(layer(host)) && plain_words(host),c"a surface has no colour of its own")
+ let cells = cells_of(host)
+ let room = bounds_of(host)
+ let size = get(c"where")
+ check(count(cells)>0,c"a surface has something to press")
+ for i in 0..count(cells) {
+  let v = item(cells,i)
+  let r = Mac.turn_rect(v,Mac.sel(c"convertRect:toView:"),bounds_of(v),host)
+  place_name(join(join(size,ns(c", ")),msg(v,c"accessibilityLabel")))
+  check(r.x>=-0.01 && r.y>=-0.01 && r.x+r.w<=room.w+0.01 && r.y+r.h<=room.h+0.01,c"a cell stays inside its surface")
+  if yes(v,c"isEnabled") { check(answers_everywhere(v),c"a cell answers across its whole shape") }
+  for j in 0..i {
+   let o = Mac.turn_rect(item(cells,j),Mac.sel(c"convertRect:toView:"),bounds_of(item(cells,j)),host)
+   check(r.x+r.w<=o.x+0.01 || o.x+o.w<=r.x+0.01 || r.y+r.h<=o.y+0.01 || o.y+o.h<=r.y+0.01,c"cells do not overlap")
+  }
+  let g = pinned(v,c"glyph")
+  if g!=0 && pinned(v,c"words")==0 {
+   let f = Mac.rect(g,Mac.sel(c"frame"),0)
+   check(near(f.x+f.w/2.0,r.w/2.0) && near(f.y+f.h/2.0,r.h/2.0),c"an icon sits in the middle of its cell")
+  }
+ }
+ place_name(size)
+}
+// Outer corner = inner corner + the space between them, measured on the card that is on screen.
+priv fn check_card(v:u64) needs { Mac } {
+ check_cells(v)
+ let plate = pinned(v,c"plate")
+ let room = bounds_of(v)
+ check(plate!=0 && !yes(layer(v),c"masksToBounds") && msg(layer(v),c"shadowPath")!=0,c"nothing cuts a card's shadow")
+ let lit = Mac.rect(plate,Mac.sel(c"frame"),0)
+ check(near(lit.w,room.w) && near(lit.h,room.h),c"a card's surface covers the card")
+ let cells = cells_of(v)
+ let right:f64 = 0.0
+ let foot:f64 = 0.0
+ for i in 0..count(cells) {
+  let c = item(cells,i)
+  let r = frame_of(c)
+  right=high(right,r.x+r.w)
+  foot=high(foot,r.y+r.h)
+  if near(r.x,PAD) || near(room.w-r.x-r.w,PAD) { check(near(real(plate,c"cornerRadius"),real(layer(c),c"cornerRadius")+PAD),c"a card's corner follows its cells") }
+ }
+ check(near(room.w-right,PAD),c"a card leaves its cells the same space on the right")
+ if room.h==CARD { check(near(room.h-foot,PAD) && near(frame_of(item(cells,0)).y,PAD),c"a card leaves its cells the same space above and below") }
+}
+priv fn sheet_seat(i:u64) -> Box needs { Mac } { let p = page_at(i); seat_of(Mac.rect(p,Mac.sel(c"boundsForBox:"),1),p) }
+priv fn resize(w:f64,h:f64) needs { Mac } {
+ let _ = Mac.pair(win(),Mac.sel(c"setContentSize:"),w,h,0)
+ pump(0.02)
+ place_name(join(join(decimal(w.to_u64()),ns(c" x ")),decimal(h.to_u64())))
+}
+priv fn check_room(w:f64,h:f64) needs { Mac } {
+ resize(w,h)
+ go(0)
+ let r = bounds_of(root())
+ check(r.w==w && r.h==h,c"the window takes the size")
+ check(rail_open()==(w>=NARROW || raised(c"railWanted")),c"the page rail knows when there is room for it")
+ let head = get(c"head")
+ check_cells(head)
+ let cells = cells_of(head)
+ for i in 0..count(cells) { let s = seat(item(cells,i)); check(s.y==8.0 && s.h==CELL && s.x+s.w<=w-EDGE+0.01,c"header cells share one line and one margin") }
+ let light = msg(win(),c"standardWindowButton:",2)
+ let l = Mac.turn_rect(light,Mac.sel(c"convertRect:toView:"),bounds_of(light),root())
+ check((l.y+l.h/2.0-HEAD/2.0).abs()<=1.0 && l.x+l.w<seat(get(c"sideCell")).x,c"the traffic lights share the header's center line")
+ let left = paper_left()
+ let tray = frame_of(get(c"tray"))
+ check_card(get(c"tray"))
+ check((tray.x+tray.w/2.0-left-(w-left)/2.0).abs()<=1.0 && tray.y+tray.h<=h-12.0,c"the tray floats in the middle of the paper")
+ let page = sheet_seat(0)
+ check((page.x+page.w/2.0-left-(w-left)/2.0).abs()<=1.0,c"the paper is centered beside the rail")
+ check(if paper_height()>h-TOP-FOOT { near(page.y,TOP) } else { page.y>=TOP-0.75 },c"the first page starts right below the header")
+ if rail_open() {
+  let first = msg(get(c"list"),c"viewWithTag:",ROWS)
+  check(first!=0 && near(seat(first).y+RIM,TOP),c"the first small sheet lines up with the first page")
+ }
+}
+priv fn check_shape() needs { Mac } {
+ for (w,h) in [(540.0f64,400.0f64),(540.0,900.0),(715.0,510.0),(716.0,400.0),(779.0,624.0),(780.0,624.0),(782.0,410.0),(1120.0,772.0),(1440.0,860.0),(920.0,410.0),(1120.0,772.0)] { check_room(w,h) }
+ // In a narrow window the rail opens over nothing and goes away again, and the choice for wide windows stays.
+ resize(540.0,400.0)
+ for want in [true,false] { run(3,0); pump(); check(rail_open()==want && yes(get(c"rail"),c"isHidden")!=want,c"the rail opens and closes in a narrow window"); check_room(540.0,400.0) }
+ check(pref(c"Side")==0,c"a narrow window does not change the choice for wide ones")
+ resize(1120.0,772.0)
+ for away in [1u64,0u64] {
+  run(3,0); pump()
+  let page = sheet_seat(0)
+  check(pref(c"Side")==away && rail_open()==(away==0) && (page.x+page.w/2.0-paper_left()-(1120.0-paper_left())/2.0).abs()<=1.0,c"in a wide window the paper takes the room the rail leaves")
+ }
+ // With changes the save button joins the header, without words when there is no room for them.
+ for w in [540.0f64,699.0,700.0,1120.0] {
+  resize(w,624.0)
+  edit(TURN,page_at(2),number(90)); pump()
+  check(!yes(get(c"saveCell"),c"isHidden"),c"unsaved changes offer a copy")
+  check_cells(get(c"head"))
+  run(29,0); pump()
+  check(yes(get(c"saveCell"),c"isHidden"),c"nothing to save, nothing to press")
+ }
+ resize(1120.0,772.0)
+}
+priv fn check_layouts() needs { Mac } {
+ for mode in 0..3u64 {
+  for compact in 0..2u64 {
+   save_pref(c"Layout",mode); save_pref(c"Compact",compact); apply_layout(); pump()
+   place_name(join(join(ns(c"layout "),decimal(mode)),if compact==1 { ns(c" without gaps") } else { ns(c"") }))
+   go(0); scroll_to(-9000.0)
+   check(sheet_seat(0).y>=TOP-0.75,c"nothing pushes the paper up under the header")
+   go(pages()-1); scroll_to(9000000.0)
+   let last = sheet_seat(pages()-1)
+   check(last.y+last.h<=bounds_of(root()).h-FOOT+1.0,c"the last line can be read above the tray")
+   go(1)
+   check(here()==1,c"a page jump lands on its page")
+  }
+ }
+ save_pref(c"Layout",0); save_pref(c"Compact",0); apply_layout()
+ go(1)
+ let was = depth()
+ zoom_to(2.0); zoom_to(1.0); zoom_to(2.0)
+ check(here()==1,c"zooming stays on the page being read")
+ check(real(pdf(),c"scaleFactor")==2.0 && was<depth(),c"zooming changes the size of the paper")
+ run(8,0)
+ check((real(pdf(),c"scaleFactor")-fitted(bounds_of(pdf()).w,772.0,680.0,790.0,false)).abs()<0.001,c"fit width fits the width")
+ run(43,0)
+ check(sheet_seat(here()).h<=772.0-TOP-FOOT+1.0,c"fit page shows the whole page")
+ run(8,0); go(0)
+ place_name(0)
+}
+// Paper that passes under the header or the rail melts. Paper that does not is left alone.
+priv fn check_seams() needs { Mac } {
+ let head = get(c"feather")
+ let side = get(c"sideSeam")
+ go(0); pump()
+ check((pinned(head,c"lens")!=0)==frosted(),c"the header is frosted unless someone wants it plain")
+ let r = seat(head)
+ check(r.x==0.0 && near(r.w,bounds_of(root()).w) && near(r.y+r.h,TOP) && near(sheet_seat(0).y,TOP),c"the seam ends exactly where the first page starts")
+ check(msg(root(),c"subviews")!=0 && !yes(head,c"isHidden") && yes(side,c"isHidden"),c"paper that fits has no seam beside the rail")
+ for (scale,slid) in [(3.0f64,0.0f64),(3.0,10.0),(3.0,200.0),(1.8,20.0)] {
+  zoom_to(scale)
+  move_to(sheet_of(page_at(0)).x+slid/unit(),depth()); pump()
+  let out = low(slid,SIDE)
+  check((under_rail()-out).abs()<=0.51 && yes(side,c"isHidden")==(slid==0.0),c"the seam comes out exactly as far as paper has gone under the rail")
+  if slid>0.0 {
+   let strip = frame_of(pinned(side,c"veil"))
+   let s = seat(side)
+   check((strip.x-(under_rail()-SIDE)).abs()<=0.01 && strip.w==SIDE && s.x==RAIL && s.y==0.0 && near(s.h,bounds_of(root()).h),c"and it stands on the rail's edge from top to bottom")
+  }
+ }
+ run(3,0); pump(); check(yes(side,c"isHidden"),c"without the rail there is no edge to melt")
+ run(3,0); pump()
+ for plain in [true,false] {
+  raise(c"plain",plain); restyle(); pump()
+  let v = get(c"feather")
+  let solid = msg(layer(get(c"head")),c"backgroundColor")!=0
+  check(solid==!frosted() && (pinned(v,c"lens")!=0)==frosted() && near(seat(v).y,if frosted() { 0.0 } else { HEAD }),c"without the frost the header is solid and only its foot fades")
+ }
+ run(8,0); go(0); pump()
+ check(yes(get(c"sideSeam"),c"isHidden"),c"and fitting the width puts the seam away")
+}
+priv fn check_keys() needs { Mac } {
+ focus(0)
+ let all = count(stops())
+ let seen:u64 = 0
+ loop {
+  step_focus(false)
+  let v = focused()
+  if v==0 || seen>all { break }
+  seen+=1
+  check(v==get(c"query") || pinned(v,c"halo")!=0,c"the control the keyboard is on shows it")
+ }
+ check(seen==all && all>10,c"Tab reaches every control once and ends on the paper")
+ step_focus(true)
+ let last = focused()
+ check(last!=0 && last==item(stops(),all-1),c"Shift-Tab starts from the other end")
+ check(key_down(stroke(53)) && focused()==0 && msg(win(),c"firstResponder")!=win(),c"Escape goes back to the paper")
+ go(0)
+ let top = depth()
+ check(key_down(stroke(49,0,c" ")) && depth()>top+100.0,c"Space reads on")
+ let _ = key_down(stroke(49,SHIFT,c" "))
+ check(near(depth(),top),c"Shift-Space goes back")
+ for (code,want) in [(119u64,2u64),(115u64,0u64),(124u64,1u64),(123u64,0u64)] { let _ = key_down(stroke(code)); check(here()==want,c"End, Home and the arrows go where they say") }
+ check(!key_down(stroke(8,1048576,c"c")),c"shortcuts are left to the menu bar")
+ // The page number is a field while it is being typed.
+ for (text,keep_it,want) in [(c"3",true,2u64),(c"99",true,2u64),(c"1",false,2u64),(c"0",true,0u64),(c"2",true,1u64)] {
+  run(25,0); pump()
+  check(get(c"pageField")!=0 && pen()!=0,c"the page number becomes a field")
+  set(pen(),c"setString:",ns(text))
+  check(typed_command(get(c"pageField"),Mac.sel(if keep_it { c"insertNewline:" } else { c"cancelOperation:" })),c"the page field answers Return and Escape")
+  check(here()==want && get(c"pageField")==0 && msg(win(),c"firstResponder")!=win(),c"a page number goes to a real page")
+ }
+ // A page more makes a new tray, also while its number is being typed.
+ run(25,0); pump(); run(20,0); pump()
+ check(pages()==4 && get(c"pageField")==0,c"a command puts the page number back")
+ run(25,0); pump(); check(get(c"pageField")!=0,c"and it can be typed again"); page_done(false)
+ run(29,0); pump(); focus(0)
+ // Settings by keyboard: open, choose, leave, and be where you were.
+ focus(get(c"settingsCell"))
+ let _ = key_down(stroke(49,0,c" "))
+ check(get(c"settings")!=0,c"Space presses the focused control")
+ check_card(get(c"settings"))
+ step_focus(false); step_focus(false); step_focus(false)
+ let _ = key_down(stroke(36))
+ check(pref(c"Theme")==2 && dark() && msg(focused(),c"tag")==102,c"a choice applies at once and keeps the keyboard's place")
+ choose(101)
+ let _ = key_down(stroke(53))
+ check(get(c"settings")==0 && focused()==get(c"settingsCell") && focused()!=0,c"Escape closes settings and returns to its icon")
+ focus(0)
+}
+priv fn check_pointer() needs { Mac } {
+ let v = get(c"searchCell")
+ let old = msg(Mac.cls(c"NSCursor"),c"currentCursor")
+ set(v,c"cursorUpdate:",0)
+ check(msg(Mac.cls(c"NSCursor"),c"currentCursor")==msg(Mac.cls(c"NSCursor"),c"pointingHandCursor"),c"a cell shows the pointing hand")
+ set(old,c"set")
+ pointer(v,true)
+ if motion() { check(msg(layer(v),c"animationForKey:",ns(c"backgroundColor"))!=0,c"a hover fades in") }
+ press(v)
+ if motion() { check(msg(layer(v),c"animationForKey:",ns(c"transform"))!=0,c"a press can be felt") }
+ tip(v)
+ let chip = frame_of(get(c"tip"))
+ check(chip.w>0.0 && chip.x>=8.0 && chip.x+chip.w<=bounds_of(root()).w-7.0 && chip.y>=HEAD-1.0,c"a tooltip stays in the window and off its own icon")
+ pointer(v,false)
+ check(get(c"tip")==0,c"a tooltip leaves with the pointer")
+ // Dragging the knob moves the paper, and it stops where the document does.
+ go(0)
+ let k = seat(get(c"knob"))
+ let from = depth()
+ queue(mouse(6,k.x+7.0,k.y+60.0)); queue(mouse(6,k.x+7.0,k.y+120.0)); queue(mouse(2,k.x+7.0,k.y+120.0))
+ knob_drag(mouse(1,k.x+7.0,k.y+10.0))
+ check(depth()>from+100.0,c"the knob moves the paper")
+ go(0)
+ // A click on a small sheet goes there, a drag moves the page, and Escape puts it back.
+ let list = get(c"list")
+ let row = slot()+LEAD
+ let first = msg(list,c"viewWithTag:",ROWS)
+ let s = seat(first)
+ let x = s.x+s.w/2.0
+ let second = msg(list,c"viewWithTag:",ROWS+1)
+ queue(mouse(2,x,s.y+row+40.0))
+ rail_press(mouse(1,x,s.y+row+40.0),second)
+ check(here()==1,c"a click on a small sheet goes to its page")
+ let p = page_at(0)
+ for held in [false,true] {
+  first=msg(list,c"viewWithTag:",ROWS)
+  for d in [12.0f64,row*0.5,row*1.1] { queue(mouse(6,x,s.y+40.0+d)) }
+  if held { queue(stroke(53)) }
+  queue(mouse(2,x,s.y+40.0+row*1.1))
+  rail_press(mouse(1,x,s.y+40.0),first)
+  drain(); pump()
+  if held { check(msg(doc(),c"indexForPage:",p)==0,c"Escape puts a dragged sheet back") }
+  else { check(msg(doc(),c"indexForPage:",p)==1 && here()==1,c"a dragged sheet moves its page"); run(29,0); pump(); check(msg(doc(),c"indexForPage:",p)==0,c"and undo moves it back") }
+ }
+ let icon = msg(app(),c"applicationIconImage")
+ check(icon!=0 && yes(icon,c"isValid"),c"the app has its icon")
+}
+priv fn check_menus() needs { Mac } {
+ let anchor = box(300.0,200.0,1.0,1.0)
+ let before = count(msg(root(),c"subviews"))
+ queue(stroke(125)); queue(stroke(36))
+ check(choose_from(page_rows(),anchor)==12,c"arrows and Return pick a row")
+ queue(stroke(126)); queue(stroke(36))
+ check(choose_from(page_rows(),anchor)==22,c"up starts from the last row")
+ queue(stroke(53))
+ check(choose_from(page_rows(),anchor)==0,c"Escape picks nothing")
+ let shut = menu_seat(anchor,300.0,menu_height(page_rows()),bounds_of(root()),false)
+ queue(mouse(5,shut.x+60.0,shut.y+PAD+ROW*1.5)); queue(mouse(1,shut.x+60.0,shut.y+PAD+ROW*1.5)); queue(mouse(2,shut.x+60.0,shut.y+PAD+ROW*1.5))
+ check(choose_from(page_rows(),anchor)==17,c"a click picks the row under it")
+ queue(mouse(1,900.0,600.0))
+ check(choose_from(page_rows(),anchor)==0,c"a click outside closes the menu")
+ check(count(msg(root(),c"subviews"))==before,c"a closed menu leaves nothing behind")
+ // The right button is about what is under it: a small sheet, the paper, chosen words, a field.
+ let third = seat(msg(get(c"list"),c"viewWithTag:",ROWS+2))
+ queue(stroke(125)); queue(stroke(36))
+ check(context(mouse(3,third.x+third.w/2.0,third.y+60.0)) && msg(page_at(2),c"rotation")==90 && msg(page_at(0),c"rotation")==0,c"the menu on a small sheet is about that sheet")
+ run(29,0); pump(); go(0)
+ let sheet = sheet_seat(0)
+ let on_paper = mouse(3,sheet.x+sheet.w/2.0,sheet.y+sheet.h*0.5)
+ queue(stroke(125)); queue(stroke(125)); queue(stroke(36))
+ check(context(on_paper) && msg(page_at(0),c"rotation")==90,c"the menu on the paper is about the page under the pointer")
+ run(29,0); pump(); go(0)
+ let had = marks_on(page_at(0))
+ find_words(c"Light gives"); queue(stroke(125)); queue(stroke(125)); queue(stroke(36))
+ check(context(on_paper) && marks_on(page_at(0))==had+1,c"with words chosen the menu is about the words")
+ run(29,0); pump(); set(pdf(),c"clearSelection")
+ check(!yes(win(),c"isDocumentEdited"),c"and all of it can be undone")
+ find_open(ns(c"light")); let f = seat(get(c"query"))
+ queue(stroke(126)); queue(stroke(36))
+ check(context(mouse(3,f.x+20.0,f.y+f.h/2.0)) && pen_allows(90),c"in a field the menu is about writing")
+ find_close(false); go(0)
+}
+priv fn same_words(p:u64,text:u64) -> bool needs { Mac } { yes(msg(p,c"string"),c"isEqualToString:",text) }
+priv fn marks_on(p:u64) -> u64 needs { Mac } { count(msg(p,c"annotations")) }
+priv fn note_on(p:u64) -> u64 needs { Mac } { let all = msg(p,c"annotations"); for i in 0..count(all) { if mark_kind(item(all,i))==4 { return item(all,i) } }; 0 }
+priv fn find_words(text:std.ffi.CStr) needs { Mac } {
+ set(pdf(),c"setCurrentSelection:animate:",msg(doc(),c"findString:fromSelection:withOptions:",ns(text),0,1),0)
+}
+priv fn check_edits() needs { Mac } {
+ let p = page_at(0)
+ let q = page_at(1)
+ go(0)
+ run(12,0); pump(); check(msg(p,c"rotation")==90 && here()==0,c"rotate turns the page")
+ run(29,0); pump(); check(msg(p,c"rotation")==0,c"undo turns it back")
+ run(30,0); pump(); check(msg(p,c"rotation")==90,c"redo turns it again")
+ run(17,0); pump(); check(msg(p,c"rotation")==0,c"rotate left is the other way")
+ run(29,0); pump(); run(29,0); pump()
+ check(msg(p,c"rotation")==0 && !yes(win(),c"isDocumentEdited"),c"undoing everything leaves nothing to save")
+ run(20,0); pump(); check(pages()==4 && page_at(0)==p && here()==1,c"duplicate puts the copy behind the page")
+ run(29,0); pump(); check(pages()==3,c"undo removes the copy")
+ go(0); run(19,0); pump(); check(page_at(1)==p && here()==1,c"move later moves the page and stays on it")
+ run(18,0); pump(); check(page_at(0)==p,c"move earlier moves it back")
+ run(29,0); pump(); run(29,0); pump()
+ go(1); run(22,0); pump()
+ check(pages()==2 && page_at(1)!=q && get(c"toast")!=0,c"delete says what it did")
+ check_card(get(c"toast"))
+ set(item(cells_of(get(c"toast")),0),c"performClick:",0); pump()
+ check(pages()==3 && page_at(1)==q && get(c"toast")==0,c"and offers the way back")
+ // Dragging over words selects them, in Tern's own tone and not in the system's accent.
+ go(0)
+ find_words(c"Light gives")
+ let words_at = line_seat(item(msg(msg(pdf(),c"currentSelection"),c"selectionsByLine"),0))
+ set(pdf(),c"clearSelection")
+ let middle = words_at.y+words_at.h/2.0
+ queue(mouse(6,words_at.x+words_at.w*0.5,middle)); queue(mouse(6,words_at.x+words_at.w-1.0,middle)); queue(mouse(2,words_at.x+words_at.w-1.0,middle))
+ let press_at = mouse(1,words_at.x+1.0,middle)
+ set(touched(press_at),c"mouseDown:",press_at)
+ let picked = msg(pdf(),c"currentSelection")
+ check(same(msg(picked,c"string"),c"Light gives"),c"dragging over words selects exactly those words")
+ check(yes(msg(picked,c"color"),c"isEqual:",color(on_paper(CHOSEN))),c"selected words wear thin ink")
+ drain()
+ // Words become marks with one highlighter and one pen, and every step can be undone.
+ let had = marks_on(p)
+ for (tag,kind,tone) in [(9u64,1u64,MARKER),(10,2,COAL),(23,3,COAL)] {
+  go(0)
+  find_words(c"Light gives"); selection_bar()
+  let bar = get(c"selection")
+  let line = line_seat(item(msg(msg(pdf(),c"currentSelection"),c"selectionsByLine"),0))
+  let at = frame_of(bar)
+  check(!yes(bar,c"isHidden") && (at.y+at.h<=line.y || at.y>=line.y+line.h),c"the tools sit beside the words, not on them")
+  check_card(bar)
+  run(tag,0); pump()
+  let a = msg(msg(p,c"annotations"),c"lastObject")
+  check(marks_on(p)==had+1 && yes(bar,c"isHidden") && !has_words(),c"one click marks the words")
+  check(mark_kind(a)==kind && yes(msg(a,c"color"),c"isEqual:",color(tone)),c"a highlight is yellow and a line is black")
+  run(29,0); pump(); check(marks_on(p)==had,c"undo lifts the mark")
+  run(30,0); pump(); check(marks_on(p)==had+1,c"redo sets it again")
+  mark_bar(a,p); check_card(get(c"markBar"))
+  run(64,0); pump(); check(get(c"markBar")==0 && marks_on(p)==had,c"erase takes the mark off")
+  run(29,0); pump(); run(29,0); pump()
+  check(marks_on(p)==had && !yes(win(),c"isDocumentEdited"),c"and nothing is left to save")
+ }
+ // Notes: write, keep, change, and typing has an undo of its own.
+ find_words(c"Light gives"); run(11,0); pump()
+ let card_now = get(c"note")
+ check(card_now!=0 && pen()==get(c"noteText"),c"a new note is ready to be written")
+ check(apart(frame_of(card_now),chosen_seat()),c"and leaves the words it is about in sight")
+ check_cells(card_now)
+ set(pen(),c"insertText:",ns(c"Check this")); pump()
+ check(allowed(29),c"typing can be undone")
+ run(29,0); pump(); check(get(c"note")!=0 && length(msg(get(c"noteText"),c"string"))==0,c"undo while writing undoes the writing")
+ set(pen(),c"insertText:",ns(c"Check this")); check(pen_allows(93) && !pen_allows(90),c"the writing menu knows what is possible")
+ pen_act(93); check(pen_allows(90),c"select all selects")
+ check(key_down(stroke(36,1048576)),c"Command-Return keeps the note"); pump()
+ let n = note_on(p)
+ check(get(c"note")==0 && n!=0 && same(msg(n,c"contents"),c"Check this"),c"the note is on the page")
+ note_card(p,n,Mac.rect(n,Mac.sel(c"bounds"),0)); check_card(get(c"note"))
+ set(get(c"noteText"),c"setString:",ns(c"Checked")); note_close(true); pump()
+ check(same(msg(n,c"contents"),c"Checked"),c"a note can be rewritten")
+ run(29,0); pump(); check(same(msg(n,c"contents"),c"Check this"),c"and undo brings the old words back")
+ run(29,0); pump(); check(marks_on(p)==had && note_on(p)==0,c"an undone note is gone")
+ // A note from another app may be empty. Reading it is safe and changes nothing.
+ let mute = auto(Mac.frame(alloc(c"PDFAnnotation"),Mac.sel(c"initWithBounds:forType:withProperties:"),box(20.0,20.0,20.0,20.0),ns(c"Text"),0,0))
+ set(p,c"addAnnotation:",mute)
+ note_card(p,mute,Mac.rect(mute,Mac.sel(c"bounds"),0)); note_close(true)
+ check(note_on(p)!=0 && !yes(win(),c"isDocumentEdited"),c"an empty note survives being read")
+ edit(REWRITE,p,pair_of(mute,ns(c"Now it speaks"))); pump(); run(29,0); pump()
+ check(length(msg(mute,c"contents"))==0,c"and goes back to being empty")
+ set(p,c"removeAnnotation:",mute)
+ note_new(); note_close(true); check(marks_on(p)==had && !yes(win(),c"isDocumentEdited"),c"an empty note was never there")
+ marker(true); find_words(c"The curve"); mark_words(9); pump()
+ check(marks_on(q)==1 && raised(c"marking"),c"the marker stays in your hand"); marker(false)
+ run(29,0); pump()
+ resize(540.0,400.0); find_words(c"The curve"); run(11,0); pump()
+ let small = frame_of(get(c"note"))
+ check(small.y>=8.0 && small.y+small.h<=frame_of(get(c"tray")).y,c"in the smallest window a note leaves the page bar alone")
+ note_close(true); set(pdf(),c"clearSelection"); resize(1120.0,772.0)
+ go(0)
+}
+priv fn wait_for_text() needs { Mac } { for _ in 0..400u64 { if all_read() { break }; pump(0.01) }; check(all_read(),c"the whole document is read") }
+priv fn check_matches(word:std.ffi.CStr) needs { Mac } {
+ let last:u64 = 0
+ for i in 0..hits_count() {
+  check(same(msg(msg(selection_at(i),c"string"),c"lowercaseString"),word),c"every match is the word that was asked for")
+  let on = peek_hit(i,0)
+  check(on>=last && on<pages(),c"matches run from the first page to the last")
+  last=on
+ }
+}
+priv fn check_find() needs { Mac } {
+ go(0)
+ find_open(ns(c"light")); wait_for_text(); pump(0.1)
+ let n = hits_count()
+ check(n==4,c"find counts every match in the sample")
+ check(finding() && pen()!=0,c"find is ready to type in")
+ // The system would write in its own accent. A click into the field must not bring that back.
+ check(plain_pen_in(pen()),c"what is typed and what is marked is ink")
+ focus(0)
+ let f = seat(get(c"query"))
+ queue(mouse(2,f.x+12.0,f.y+f.h/2.0)); set(win(),c"sendEvent:",mouse(1,f.x+12.0,f.y+f.h/2.0)); pump(0.02)
+ check(pen()!=0 && plain_pen_in(pen()),c"and stays ink after a click into the field")
+ set(pen(),c"selectAll:"); set(pen(),c"insertText:",ns(c"gives\nconcrete\n")); pump(0.1)
+ check(same(msg(get(c"query"),c"stringValue"),c"gives concrete") && hits_count()==1,c"words pasted across a line break are found")
+ set(pen(),c"selectAll:"); set(pen(),c"insertText:",ns(c"light\n")); pump(0.1)
+ check_card(get(c"find"))
+ check_matches(c"light")
+ check(same(msg(get(c"tally"),c"stringValue"),c"1 of 4"),c"find says where it is")
+ step_hit(false); check(count_of(get(c"hit"))==1,c"next goes on")
+ step_hit(true); step_hit(true); check(count_of(get(c"hit"))==3,c"previous goes round from the first to the last")
+ let seen = seat_of(Mac.rect(get(c"match"),Mac.sel(c"boundsForPage:"),page_at(peek_hit(3,0))),page_at(peek_hit(3,0)))
+ check(seen.y>=TOP && seen.y+seen.h<=bounds_of(root()).h-FOOT+1.0,c"the match is on screen and nothing covers it")
+ // Pages that move take their text along.
+ let p = page_at(0)
+ edit(MOVE,p,number(2)); pump(0.1)
+ check(hits_count()==n,c"moving a page keeps every match"); check_matches(c"light")
+ edit(INSERT,auto(msg(p,c"copy")),number(0)); pump(0.1)
+ check(hits_count()>n,c"a duplicated page can be searched too"); check_matches(c"light")
+ run(29,0); pump(0.1); run(29,0); pump(0.1)
+ check(hits_count()==n && page_at(0)==p,c"and undo counts as before")
+ // The way back on a toast is about the page, also while a search is being typed.
+ run(22,0); pump(0.1); write_in(get(c"query"))
+ set(item(cells_of(get(c"toast")),0),c"performClick:",0); pump(0.1)
+ check(pages()==3 && hits_count()==n,c"undo on a toast brings the page back")
+ set(get(c"query"),c"setStringValue:",ns(c"zebra crossing")); asked()
+ check(hits_count()==0 && same(msg(get(c"tally"),c"stringValue"),c"No matches") && !yes(get(c"findNext"),c"isEnabled"),c"no match is said plainly")
+ for w in [540.0f64,1120.0] { resize(w,500.0); check_card(get(c"find")); let c = frame_of(get(c"find")); check(c.x>=paper_left()+8.0 && c.x+c.w<=w-8.0,c"find fits beside the rail") }
+ resize(1120.0,772.0)
+ set(get(c"query"),c"setStringValue:",ns(c"light")); asked()
+ find_close(true)
+ check(!finding() && has_words(),c"closing find leaves the match selected")
+ set(pdf(),c"clearSelection"); set_hidden(c"selection",true)
+ // The lanes that read the file finish in any order. Here the last page comes in first.
+ go(0); index_drop()
+ for i in 0..pages() { pin(page_at(i),c"folded",0) }
+ raise(c"indexing",true); keep(c"read",number(0))
+ find_open(ns(c"light")); hand_in(pages()-1)
+ check(hits_count()>0 && get(c"hit")==0 && get(c"match")==0 && here()==0 && same(msg(get(c"tally"),c"stringValue"),c"Looking…"),c"a match further on waits for the pages before it")
+ step_hit(false); check(get(c"hit")!=0,c"and can still be asked for")
+ keep(c"hit",0); keep(c"match",0); go(0)
+ for i in 0..pages()-1 { hand_in(i) }
+ check(count_of(get(c"hit"))==0 && get(c"match")!=0 && hits_count()==n && peek_hit(0,0)<pages()-1,c"the nearest match comes first, whichever page was read first")
+ find_close(false); go(0)
+ place_name(0)
+}
+priv fn plain_pen_in(t:u64) -> bool needs { Mac } {
+ let mark = msg(msg(t,c"selectedTextAttributes"),c"objectForKey:",ns(c"NSBackgroundColor"))
+ colourless(cg(msg(t,c"insertionPointColor"))) && mark!=0 && colourless(cg(mark))
+}
+// One page as a lane would hand it over, at a moment of our choosing.
+priv fn hand_in(i:u64) needs { Mac } {
+ let job = many()
+ set(job,c"addObject:",get(c"edition")); set(job,c"addObject:",number(i))
+ let done = many()
+ set(done,c"addObject:",job); set(done,c"addObject:",one(fold_text(msg(page_at(i),c"string"))))
+ read_done(done); recount()
+}
+priv fn check_files() needs { Mac } {
+ let files = msg(Mac.cls(c"NSFileManager"),c"defaultManager")
+ let folder = msg(msg(files,c"temporaryDirectory"),c"URLByAppendingPathComponent:",join(ns(c"tern-verify-"),decimal(msg(msg(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"processIdentifier"))))
+ set(files,c"createDirectoryAtURL:withIntermediateDirectories:attributes:error:",folder,1)
+ let data = Mac.cls(c"NSData")
+ let original_bytes = msg(data,c"dataWithContentsOfURL:",sample())
+ let d = doc()
+ let p = page_at(0)
+ let words_of_last = msg(msg(page_at(2),c"string"),c"copy")
+ // Everything at once, then a copy, then a fresh reader for the copy.
+ edit(TURN,page_at(1),number(90)); pump()
+ find_words(c"Light gives"); mark(1); pump()
+ find_words(c"Light gives"); note_new(); set(get(c"noteText"),c"setString:",ns(c"Façade, 1912")); note_close(true); pump()
+ edit(MOVE,page_at(2),number(0)); pump()
+ let url = msg(folder,c"URLByAppendingPathComponent:",ns(c"copy.pdf"))
+ check(write_copy(d,url),c"a copy can be written")
+ let again = auto(msg(alloc(c"PDFDocument"),c"initWithURL:",url))
+ check(msg(again,c"pageCount")==3,c"the copy opens with every page")
+ check(same_words(msg(again,c"pageAtIndex:",0),words_of_last),c"in the new order")
+ check(msg(msg(again,c"pageAtIndex:",2),c"rotation")==90,c"with the turned page turned")
+ let marks = msg(msg(again,c"pageAtIndex:",1),c"annotations")
+ let note_found = false
+ let mark_found = false
+ for i in 0..count(marks) {
+  let a = item(marks,i)
+  if mark_kind(a)==4 && same(msg(a,c"contents"),c"Façade, 1912") { note_found=true }
+  if mark_kind(a)==1 { let r = Mac.rect(a,Mac.sel(c"bounds"),0); mark_found=r.w>20.0 && r.h>4.0 }
+ }
+ check(note_found && mark_found,c"and with its note and its mark")
+ check(yes(original_bytes,c"isEqualToData:",msg(data,c"dataWithContentsOfURL:",sample())),c"the original file is untouched, byte for byte")
+ // The opened file is refused as the place for a copy, whatever path leads to it.
+ let link = msg(folder,c"URLByAppendingPathComponent:",ns(c"link.pdf"))
+ set(files,c"createSymbolicLinkAtURL:withDestinationURL:error:",link,url)
+ let twin = msg(folder,c"URLByAppendingPathComponent:",ns(c"twin.pdf"))
+ set(files,c"copyItemAtURL:toURL:error:",url,twin)
+ let missing = msg(folder,c"URLByAppendingPathComponent:",ns(c"missing.pdf"))
+ check(same_file(url,url) && same_file(link,url) && same_file(url,link),c"one file is recognised through a link")
+ check(file_id(twin)!=0 && !same_file(twin,url) && !same_file(missing,url) && !same_file(missing,twin),c"another file is another file, even with the same bytes")
+ // Leaving with changes asks first. Escape keeps working, the second row lets go of them.
+ queue(stroke(53)); check(!safe_close() && doc()==d,c"Escape keeps the changes and the document")
+ check(get(c"scrim")==0 && !raised(c"asking"),c"an answered question is gone")
+ // Undo in the order things were done leaves the document as it was opened.
+ for _ in 0..4u64 { run(29,0); pump() }
+ check(!yes(win(),c"isDocumentEdited") && page_at(0)==p && marks_on(p)==0 && msg(page_at(1),c"rotation")==0,c"four undos later nothing has changed")
+ // Files that cannot be opened leave the open one alone.
+ let broken = msg(folder,c"URLByAppendingPathComponent:",ns(c"broken.pdf"))
+ set(ns(c"This is not a PDF."),c"writeToURL:atomically:encoding:error:",broken,1,4)
+ queue(stroke(36)); check(!show(broken) && doc()==d,c"a broken file leaves the open document alone")
+ let locked = msg(folder,c"URLByAppendingPathComponent:",ns(c"locked.pdf"))
+ let secrets = msg(Mac.cls(c"NSMutableDictionary"),c"dictionary")
+ set(secrets,c"setObject:forKey:",ns(c"tern"),ns(c"PDFDocumentUserPasswordOption"))
+ set(secrets,c"setObject:forKey:",ns(c"owner"),ns(c"PDFDocumentOwnerPasswordOption"))
+ check(yes(d,c"writeToURL:withOptions:",locked,secrets),c"a locked file can be made for this check")
+ queue(stroke(53)); check(!show(locked) && doc()==d && get(c"typed")==0,c"Escape leaves a locked file locked")
+ for k in [c"n",c"o"] { queue(stroke(0,0,k)) }
+ queue(stroke(36,0,c"\r"))
+ for k in [c"t",c"e",c"r",c"n"] { queue(stroke(0,0,k)) }
+ queue(stroke(36,0,c"\r"))
+ check(show(locked) && doc()!=d && pages()==3,c"the second try with the right password opens it"); pump(0.05)
+ find_open(ns(c"light")); wait_for_text(); pump(0.05)
+ check(hits_count()==4,c"a locked file can be searched once it is open")
+ find_close(false)
+ // The desk remembers the file until it is taken off.
+ check(count(known())==1 && file_rows().len()==5,c"an opened file is remembered")
+ run(28,0); pump()
+ check(doc()==0 && get(c"home")!=0 && yes(pdf(),c"isHidden"),c"closing goes back to the desk")
+ for (w,h) in [(540.0f64,400.0f64),(780.0,500.0),(1120.0,772.0),(1500.0,860.0)] { resize(w,h); check_cells(get(c"home")) }
+ settings_open(); check_card(get(c"settings")); choose(102); check(dark() && get(c"settings")!=0 && pinned(get(c"homeSettings"),c"on")!=0,c"the desk changes while it is empty, and the icon of the open card stays lit")
+ check_card(get(c"settings"))
+ choose(111); check(!yes(msg(get(c"settings"),c"viewWithTag:",120),c"isEnabled"),c"page spacing cannot be changed while one page shows")
+ choose(110); check(yes(msg(get(c"settings"),c"viewWithTag:",120),c"isEnabled"),c"and can be again once pages follow each other")
+ settings_close()
+ check(pinned(get(c"homeSettings"),c"on")==0,c"and goes out with it")
+ check_cells(get(c"home")); choose(101)
+ check(!dark() && get(c"home")!=0,c"and back again without its settings open")
+ let v = item(get(c"sheets"),0)
+ let on_desk = seat(v)
+ queue(stroke(126)); queue(stroke(36))
+ check(context(mouse(3,on_desk.x+on_desk.w/2.0,on_desk.y+on_desk.h/2.0)),c"a sheet on the desk has a menu")
+ check(count(known())==0 && msg(item(get(c"sheets"),0),c"tag")==2,c"a file can be taken off the desk")
+ drop_show(sample())
+ check(get(c"drop")!=0 && answers_everywhere(get(c"primary")),c"a file held over the window covers nothing"); remove(c"drop")
+ place_name(0)
+ set(files,c"removeItemAtURL:error:",folder)
+ run(2,0); pump(0.05)
+ check(doc()!=0 && get(c"home")==0 && here()==0 && !yes(win(),c"isDocumentEdited"),c"the sample opens again from the desk")
+}
+// Colours and surfaces are rebuilt, the reader's place is not.
+priv fn check_looks() needs { Mac } {
+ go(1); roll(120.0)
+ let place_now = depth()
+ for theme in [2u64,1u64] {
+  save_pref(c"Theme",theme); restyle()
+  place_name(ns(if theme==2 { c"night" } else { c"day" }))
+  check(dark()==(theme==2) && near(depth(),place_now) && here()==1,c"a new look keeps the reader's place")
+  check(yes(msg(win(),c"backgroundColor"),c"isEqual:",color(if theme==2 { COAL } else { CHALK })),c"the desk wears one of the two colours")
+  check_card(get(c"tray")); check_cells(get(c"head"))
+  check(plain_layer(layer(get(c"rail"))) && plain_words(get(c"rail")),c"and the rail beside the paper has no colour of its own")
+ }
+ save_pref(c"Theme",0); restyle()
+ // The system changes its look behind Tern's back. Tern follows and paints everything again.
+ let by_system = dark()
+ set(app(),c"setAppearance:",msg(Mac.cls(c"NSAppearance"),c"appearanceNamed:",ns(if by_system { c"NSAppearanceNameAqua" } else { c"NSAppearanceNameDarkAqua" })))
+ pump(0.2)
+ check(dark()==by_system && count_of(get(c"night"))==bit(dark()) && yes(msg(win(),c"backgroundColor"),c"isEqual:",hue(.Desk)),c"without a choice of its own Tern looks like the system")
+ save_pref(c"Theme",1); restyle(); go(0)
+ place_name(0)
+}
+// The app icon is a choice as well. While Tern checks itself a folder stands in for the app, because an app that is
+// being checked must not be changed.
+priv fn check_icon() needs { Mac } {
+ let files = msg(Mac.cls(c"NSFileManager"),c"defaultManager")
+ let laid = join(icon_home(),ns(c"/Icon\r"))
+ check(length(icon_home())>0 && !yes(icon_home(),c"isEqualToString:",msg(msg(Mac.cls(c"NSBundle"),c"mainBundle"),c"bundlePath")) && icon_gone(),c"a folder stands in for the app")
+ settings_open(); pump()
+ for n in [1u64,2,0] {
+  let v = msg(get(c"settings"),c"viewWithTag:",140+n)
+  let r = seat(v)
+  queue(mouse(2,r.x+r.w/2.0,r.y+r.h/2.0))
+  set(win(),c"sendEvent:",mouse(1,r.x+r.w/2.0,r.y+r.h/2.0)); pump(0.05); icon_wait()
+  check(pref(c"Icon")==n && get(c"settings")!=0,c"a click on an icon chooses it and the settings stay")
+  check(yes(files,c"fileExistsAtPath:",laid)==(n!=0) && icon_gone()==(n==0),c"the chosen icon is on the app, and the original leaves nothing behind")
+  for i in 0..3 {
+   let o = msg(get(c"settings"),c"viewWithTag:",140+i)
+   let pic = pinned(o,c"pic")
+   let seen = Mac.rect(pic,Mac.sel(c"frame"),0)
+   check(msg(pic,c"contents")!=0 && near(seen.x+seen.w/2.0,ICON/2.0) && near(seen.y+seen.h/2.0,ICON/2.0),c"an app icon sits in the middle of its cell")
+   check((msg(pinned(o,c"hoop"),c"strokeColor")!=0)==(i==n) && count_of(msg(o,c"accessibilityValue"))==bit(i==n),c"the chosen icon wears the ring, and no other")
+  }
+ }
+ // An update brings the original back. Then the choice is put on again without being asked for.
+ save_pref(c"Icon",2); icon_apply(); icon_wait(); check(!icon_gone(),c"an icon can be put on without the settings")
+ set(files,c"removeItemAtPath:error:",laid); check(icon_gone(),c"and it is noticed when it is gone")
+ save_pref(c"Icon",0); icon_apply(); settings_close()
+ check(icon_gone(),c"the original icon is back")
+}
+priv fn verify() needs { Mac } {
+ // A question nobody answers must not keep it waiting for ever.
+ let _ = Mac.alarm(120)
+ pump(0.2)
+ let files = msg(Mac.cls(c"NSFileManager"),c"defaultManager")
+ let stand_in = msg(msg(msg(files,c"temporaryDirectory"),c"URLByAppendingPathComponent:",join(ns(c"tern-icon-"),msg(msg(Mac.cls(c"NSUUID"),c"UUID"),c"UUIDString"))),c"path")
+ set(files,c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:",stand_in,1)
+ keep(c"iconHome",stand_in)
+ check(pages()==3,c"the sample has its three pages")
+ // First, so that everything below also runs in an app whose icon was changed.
+ check_icon()
+ check_shape()
+ check_layouts()
+ check_seams()
+ check_keys()
+ check_pointer()
+ check_menus()
+ check_edits()
+ check_find()
+ check_files()
+ check_looks()
+ set(files,c"removeItemAtPath:error:",stand_in)
+ let bad = count_of(get(c"failed"))
+ let n = decimal(count_of(get(c"checked")))
+ Mac.print(if bad==0 { join(join(ns(c"PASS  "),n),ns(c" checks")) } else { join(join(decimal(bad),ns(c" failed of ")),n) })
+ Mac.stop(if bad==0 { 0 } else { 1 })
+}

@@ -1,0 +1,146 @@
+namespace tern
+// Questions and answers. A toast says what happened and offers the way back; a dialog asks only when
+// something would otherwise be lost. Both are cards inside the window.
+priv fn toast(text:std.ffi.CStr,action:std.ffi.CStr,tag:u64,icon:Icon=.None) needs { Mac } { toast_text(ns(text),action,tag,icon) }
+priv fn toast_text(text:u64,action:std.ffi.CStr,tag:u64,icon:Icon=.None) needs { Mac } {
+ toast_hide()
+ let r = bounds_of(root())
+ let label = ns(action)
+ let start:f64 = if icon==.None { 18.0 } else { 44.0 }
+ let tw = low(width_of(text,14.0),r.w-160.0)
+ let aw:f64 = if length(label)>0 { width_of(label,14.0,5)+22.0 } else { 0.0 }
+ let w = start+tw+if aw>0.0 { 12.0+aw+PAD } else { 16.0 }
+ let left = paper_left()
+ let tray = frame_of(get(c"tray"))
+ let v = card(root(),box((left+(r.w-left-w)/2.0).round(),if doc()!=0 && tray.h>0.0 { tray.y-CARD-GAP } else { r.h-CARD-24.0 },w,CARD))
+ keep(c"toast",v)
+ if icon!=.None {
+  let g = view(v,c"TernGhost",box(PAD+2.0,PAD,CELL,CELL))
+  dress(g,icon,CELL/2.0,CELL/2.0)
+  ink(g,hue(.Ink),hue(.Ink))
+ }
+ let _ = words(v,text,start,CARD/2.0,tw,14.0)
+ if aw>0.0 { let _ = worded(v,box(w-PAD-aw,PAD,aw,CELL),label,tag,CHOICE) }
+ set(v,c"setAccessibilityLabel:",text)
+ speak(text)
+ arrive(v,8.0)
+ set(Mac.cls(c"NSObject"),c"cancelPreviousPerformRequestsWithTarget:selector:object:",ctl(),Mac.sel(c"untoast:"),0)
+ after(if aw>0.0 { 6.0 } else { 2.6 },c"untoast:",0)
+}
+// VoiceOver hears what the eye gets.
+priv fn speak(text:u64) needs { Mac } {
+ Mac.announce(win(),ns(c"AXAnnouncementRequested"),msg(Mac.cls(c"NSDictionary"),c"dictionaryWithObject:forKey:",text,ns(c"AXAnnouncementKey")))
+}
+priv fn toast_hide() needs { Mac } { forget(c"untoast:",0); remove(c"toast") }
+priv const DIALOG_W:f64 = 344.0
+// Returns the tag of the row that was chosen. Enter takes the first row and Escape the last.
+priv fn ask(title:u64,detail:u64,rows:[Row],secret:bool=false) -> u64 needs { Mac } {
+ if raised(c"asking") { return 0 }
+ forget(c"tip:",get(c"tipFor"))
+ remove(c"tip")
+ raise(c"asking",true)
+ keep(c"answer",0)
+ let r = bounds_of(root())
+ let scrim = view(root(),c"TernScrim",r)
+ set(scrim,c"setAutoresizingMask:",18)
+ set(layer(scrim),c"setBackgroundColor:",cg(color(COAL,if dark() { 0.55 } else { 0.22 })))
+ keep(c"scrim",scrim)
+ let inner = DIALOG_W-PAD*2.0
+ let text = words(scrim,detail,0.0,0.0,DIALOG_W-40.0,14.0,.Soft)
+ set(text,c"setLineBreakMode:",0)
+ set(msg(text,c"cell"),c"setWraps:",1)
+ set(text,c"setMaximumNumberOfLines:",0)
+ let tall = Mac.fit_rect(msg(text,c"cell"),Mac.sel(c"cellSizeForBounds:"),box(0.0,0.0,DIALOG_W-40.0,600.0)).y.ceil()
+ let box_h:f64 = if secret { CELL+GAP } else { 0.0 }
+ let h = 52.0+tall+14.0+box_h+rows.len().to_f64()*ROW+PAD
+ let v = card(scrim,box(((r.w-DIALOG_W)/2.0).round(),high(12.0,(r.h-h)*0.4).round(),DIALOG_W,h))
+ set(v,c"setAutoresizingMask:",45)
+ set(v,c"setAccessibilityRole:",ns(c"AXGroup"))
+ set(v,c"setAccessibilityLabel:",title)
+ let _ = words(v,title,20.0,33.0,DIALOG_W-40.0,17.0,.Ink,6)
+ set(v,c"addSubview:",text)
+ place(text,box(20.0,52.0,DIALOG_W-40.0,tall))
+ let y = 52.0+tall+14.0
+ if secret {
+  let well = view(v,c"TernView",box(PAD,y,inner,CELL))
+  // The same wash as the page number while it is being typed: this is where the caret is.
+  set(layer(well),c"setBackgroundColor:",cg(hue(.On)))
+  round_to(layer(well),CELL_R)
+  let key = view(well,c"TernGhost",box(0.0,0.0,40.0,CELL))
+  dress(key,.Key,20.0,CELL/2.0)
+  ink(key,hue(.Ink),hue(.Ink))
+  let f = field(well,40.0,CELL/2.0,inner-52.0,14.0,ns(c"Password"),true)
+  set(f,c"setAccessibilityLabel:",ns(c"Password"))
+  keep(c"secret",f)
+  y+=CELL+GAP
+ }
+ let cells = many()
+ for i in 0..rows.len() {
+  let one_row = rows[i]
+  let b = tile(v,box(PAD,y,inner,ROW),one_row.tag,QUIET)
+  set(b,c"setAccessibilityLabel:",one_row.title)
+  dress(b,one_row.icon,20.0,ROW/2.0)
+  pin(b,c"words",words(b,one_row.title,40.0,ROW/2.0,inner-100.0,14.0,.Ink,if i==0 { 5 } else { 4 }))
+  let key = ns(if i==0 { c"↩" } else if i+1==rows.len() { c"esc" } else { one_row.key })
+  if length(key)>0 { let k = width_of(key,12.0); let _ = words(b,key,inner-k-10.0,ROW/2.0,k,12.0,.Soft,4,2) }
+  paint(b,false)
+  set(cells,c"addObject:",b)
+  y+=ROW
+ }
+ show_row(item(cells,0),true)
+ speak(join(join(title,ns(c". ")),detail))
+ tween(layer(scrim),c"opacity",scalar(0.1),scalar(1.0),0.14)
+ tween(layer(v),c"transform.translation.y",scalar(8.0),scalar(0.0),0.18)
+ if secret { write_in(get(c"secret")) } else { set(win(),c"makeFirstResponder:",v) }
+ let got = await_answer(cells,secret)
+ if secret { keep(c"typed",if got==rows[0].tag { msg(get(c"secret"),c"stringValue") } else { 0u64 }); keep(c"secret",0) }
+ raise(c"asking",false)
+ remove(c"scrim")
+ if pdf()!=0 { set(win(),c"makeFirstResponder:",pdf()) }
+ got
+}
+priv fn await_answer(cells:u64,typing:bool) -> u64 needs { Mac } {
+ let n = count(cells)
+ let hot:u64 = 0
+ let forever = msg(Mac.cls(c"NSDate"),c"distantFuture")
+ let mode = ns(c"NSEventTrackingRunLoopMode")
+ loop {
+  let e = msg(app(),c"nextEventMatchingMask:untilDate:inMode:dequeue:",std.u64.MAX,forever,mode,1)
+  if msg(e,c"type")==10 {
+   let code = msg(e,c"keyCode")
+   if code==53 { return msg(item(cells,n-1),c"tag") }
+   if code==36 || code==76 { return msg(item(cells,hot),c"tag") }
+   if code==125 || code==126 || code==48 {
+    show_row(item(cells,hot),false)
+    hot=if code==125 || (code==48 && msg(e,c"modifierFlags")&SHIFT==0) { (hot+1)%n } else { (hot+n-1)%n }
+    show_row(item(cells,hot),true)
+    continue
+   }
+   if !typing && msg(e,c"modifierFlags")&1048576==0 { continue }
+  }
+  set(app(),c"sendEvent:",e)
+  let said = get(c"answer")
+  if said!=0 { return count_of(said) }
+ }
+}
+priv fn tell_user(title:std.ffi.CStr,detail:std.ffi.CStr) needs { Mac } {
+ // Before there is a document on screen, a failure needs more than a passing word.
+ let _ = ask(ns(title),ns(detail),[row(.Check,c"OK",80)])
+}
+// True when it is safe to leave this document.
+priv fn safe_close() -> bool needs { Mac } {
+ note_close(true)
+ if !yes(win(),c"isDocumentEdited") { return true }
+ let name = pinned(get(c"title"),c"name")
+ let detail = join(name,ns(c" has changes that are not in a saved copy yet. Your original file is untouched."))
+ match ask(ns(c"Keep your changes?"),detail,[row(.Save,c"Save a copy…",81), row(.Trash,c"Discard changes",82), row(.Close,c"Keep working",83)]) {
+  81 => { save_copy(false); !yes(win(),c"isDocumentEdited") }
+  82 => true,
+  _ => false,
+ }
+}
+priv fn about() needs { Mac } {
+ let version = msg(msg(Mac.cls(c"NSBundle"),c"mainBundle"),c"objectForInfoDictionaryKey:",ns(c"CFBundleShortVersionString"))
+ let title = join(ns(c"Tern "),if version==0 { ns(c"") } else { version })
+ let _ = ask(title,ns(c"A quiet, open-source PDF reader. Documents, search and notes stay on this Mac."),[row(.Check,c"OK",80)])
+}

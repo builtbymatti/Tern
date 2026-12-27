@@ -1,0 +1,472 @@
+namespace tern
+// Commands, pointer events and startup. A command is a number, so a cell, a menu row, a shortcut and the
+// menu bar all run the same code.
+priv fn allowed(tag:u64) -> bool needs { Mac } {
+ if tag>=90 && tag<94 { return pen_allows(tag) }
+ if raised(c"asking") { return tag>=80 && tag<90 }
+ if tag==1 || tag==2 || tag==16 || tag==28 || tag==42 || (tag>=100 && tag<RECENT+100) { return true }
+ if tag==45 || tag==46 { return get(c"contextPath")!=0 }
+ if doc()==0 { return false }
+ let d = doc()
+ match tag {
+  4 => here()>0,
+  5 => here()+1<pages(),
+  29 => yes(history(),c"canUndo"),
+  35 => yes(get(c"history"),c"canUndo"),
+  30 => yes(history(),c"canRedo"),
+  27 => yes(d,c"allowsPrinting"),
+  33 => has_words() && yes(d,c"allowsCopying"),
+  41 => has_words(),
+  9 | 10 | 11 | 23 | 34 | 64 => yes(d,c"allowsCommenting"),
+  12 | 17 | 18 | 19 | 20 | 21 | 22 => {
+   if !yes(d,c"allowsDocumentAssembly") { return false }
+   let i = msg(d,c"indexForPage:",page())
+   if tag==18 { i>0 } else if tag==19 { i+1<pages() } else if tag==22 { pages()>1 } else if tag==21 { yes(d,c"allowsCopying") } else { true }
+  }
+  _ => true,
+ }
+}
+priv fn run(tag:u64,sender:u64) needs { Mac } {
+ if tag==0 { return }
+ if tag>=90 && tag<94 { pen_act(tag); return }
+ if raised(c"asking") { if allowed(tag) { keep(c"answer",number(tag)) }; return }
+ if !allowed(tag) { return }
+ if tag>=100 && tag<RECENT { choose(tag); return }
+ if get(c"settings")!=0 { settings_close(); if tag==16 { return } }
+ if tag>=60 && tag<70 { mark_act(tag); return }
+ if tag>=RECENT && tag<ROWS { let list = recents(); if tag-RECENT<count(list) { let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",item(list,tag-RECENT))) }; return }
+ if tag>=ROWS { go(tag-ROWS); return }
+ remove(c"markBar")
+ let undoing = tag==29 || tag==30
+ if tag!=71 && tag!=72 && !undoing { note_close(true) }
+ if tag!=25 && !undoing { page_done(false) }
+ set_hidden(c"selection",true)
+ match tag {
+  1 => pick(),
+  2 => { let _ = show(sample()) }
+  3 => {
+   if bounds_of(root()).w<NARROW { raise(c"railWanted",!raised(c"railWanted")) } else { save_pref(c"Side",1-pref(c"Side")) }
+   keep(c"followed",0)
+   reflow(false)
+  }
+  4 => go(here()-1),
+  5 => go(here()+1),
+  6 => { keep(c"fit",0); zoom_to(stop_from(real(pdf(),c"scaleFactor"),false)) }
+  7 => { keep(c"fit",0); zoom_to(stop_from(real(pdf(),c"scaleFactor"),true)) }
+  8 => { keep(c"fit",number(1)); hold_place() { apply_fit() }; refresh() }
+  43 => { keep(c"fit",number(2)); apply_fit(); go(here()) }
+  24 => { keep(c"fit",0); zoom_to(1.0) }
+  9 | 10 | 23 => mark_words(tag),
+  11 => note_new(),
+  71 => note_close(true),
+  72 => { let a = get(c"noteMark"); let p = get(c"notePage"); note_close(false); if a!=0 { edit(DETACH,p,a) } }
+  34 => edit(DETACH,page(),get(c"annotation")),
+  12 | 17 => { let p = page(); edit(TURN,p,number((msg(p,c"rotation")+if tag==12 { 90 } else { 270 })%360)) }
+  18 | 19 => { let p = page(); let i = msg(doc(),c"indexForPage:",p); edit(MOVE,p,number(if tag==18 { i-1 } else { i+1 })) }
+  20 => { let p = page(); let i = msg(doc(),c"indexForPage:",p); edit(INSERT,auto(msg(p,c"copy")),number(i+1)) }
+  21 => save_copy(true),
+  22 => { let p = page(); let i = msg(doc(),c"indexForPage:",p); edit(REMOVE,p,0); toast_text(join(join(ns(c"Page "),decimal(i+1)),ns(c" deleted")),c"Undo",35,.Trash) }
+  13 => { turn_on(sender,true); let t = choose_from(page_rows(),seat(sender),true); turn_on(get(c"pagesCell"),false); run(t,0) }
+  40 => { turn_on(sender,true); let t = choose_from(file_rows(),seat(sender)); turn_on(get(c"title"),false); run(t,0) }
+  14 | 32 => step_hit(tag==32),
+  31 => { if finding() && sender!=0 && is_a(sender,c"NSButton") { find_close(false) } else { find_open(0) } }
+  41 => find_open(msg(msg(msg(pdf(),c"currentSelection"),c"string"),c"copy")),
+  44 => find_close(true),
+  15 => save_copy(false),
+  16 => settings_open(),
+  25 => page_edit(),
+  26 => set(msg(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"activateFileViewerSelectingURLs:",one(msg(win(),c"representedURL"))),
+  27 => set(pdf(),c"printWithInfo:autoRotate:",msg(Mac.cls(c"NSPrintInfo"),c"sharedPrintInfo"),1),
+  28 => close_document(),
+  29 => { toast_hide(); set(history(),c"undo") }
+  35 => { toast_hide(); set(get(c"history"),c"undo") }
+  30 => set(history(),c"redo"),
+  33 => copy_text(msg(msg(pdf(),c"currentSelection"),c"string")),
+  42 => about(),
+  45 => set(msg(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"activateFileViewerSelectingURLs:",one(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",get(c"contextPath")))),
+  46 => leave_desk(get(c"contextPath")),
+  _ => {}
+ }
+}
+// The page number is the field. Click it, type, press Return.
+priv fn page_edit() needs { Mac } {
+ let jump = get(c"jump")
+ if jump==0 || get(c"pageField")!=0 { return }
+ forget(c"tip:",get(c"tipFor"))
+ remove(c"tip")
+ let label = pinned(jump,c"words")
+ let rest_of = frame_of(pinned(jump,c"rest"))
+ let host = msg(jump,c"superview")
+ let at = frame_of(jump)
+ let w = width_of(decimal(pages()),14.0,5)+6.0
+ let start = high(8.0,rest_of.x-w)
+ let f = field(host,at.x+start,CARD/2.0,rest_of.x-start,14.0,ns(c""))
+ set(f,c"setFont:",font(14.0,5))
+ set(f,c"setAlignment:",2)
+ set(f,c"setStringValue:",decimal(here()+1))
+ set(f,c"setAccessibilityLabel:",ns(c"Page number"))
+ keep(c"pageField",f)
+ set(label,c"setHidden:",1)
+ turn_on(jump,true)
+ write_in(f)
+}
+priv fn page_done(commit:bool) needs { Mac } {
+ let f = get(c"pageField")
+ if f==0 { return }
+ let n = msg(f,c"integerValue")
+ let typed = length(msg(f,c"stringValue"))>0
+ keep(c"pageField",0)
+ set(f,c"removeFromSuperview")
+ let jump = get(c"jump")
+ set(pinned(jump,c"words"),c"setHidden:",0)
+ turn_on(jump,false)
+ set(win(),c"makeFirstResponder:",pdf())
+ // Past the end means the last page. A negative number reads back as a very large one.
+ if commit && typed { go(if n==0 || n>0x7fffffffffffffff { 0 } else { std.num.min(n,pages())-1 }) }
+}
+// A field is handed the pen before the press reaches it. Left to AppKit, a click would bring back the system's accent.
+priv fn take_up(field:u64) needs { Mac } {
+ if is_a(field,c"NSTextView") { set(win(),c"makeFirstResponder:",field) } else if field!=0 && msg(field,c"currentEditor")==0 { write_in(field) }
+}
+priv fn context(e:u64) -> bool needs { Mac } {
+ come_forward(e)
+ let at = spot(e,root())
+ let anchor = box(at.x,at.y,1.0,1.0)
+ let field = field_under(e)
+ if field!=0 {
+  take_up(field)
+  run(choose_from(writing_rows(),anchor),0)
+  return true
+ }
+ if raised(c"asking") { return false }
+ if doc()==0 {
+  let v = sheet_under(e)
+  if v==0 { return true }
+  keep(c"contextPath",pinned(v,c"path"))
+  run(choose_from(desk_rows(v),anchor),0)
+  keep(c"contextPath",0)
+  return true
+ }
+ let row_hit = row_under(e)
+ if row_hit!=0 {
+  keep(c"contextPage",pinned(row_hit,c"page"))
+  let t = choose_from(page_rows(),anchor)
+  run(t,0)
+  keep(c"contextPage",0)
+  return true
+ }
+ if !over_paper(e) { return true }
+ if has_words() { run(choose_from(text_rows(),anchor),0); return true }
+ let u = under(e)
+ if u.page==0 { return true }
+ keep(c"contextPage",u.page)
+ keep(c"annotation",u.mark)
+ keep(c"event",e)
+ run(choose_from(paper_rows(),anchor),0)
+ for k in [c"contextPage",c"annotation",c"event"] { keep(k,0) }
+ true
+}
+// What is drawn under the pointer, whatever AppKit lays over it.
+priv fn touched(e:u64) -> u64 needs { Mac } {
+ let q = Mac.point(e,Mac.sel(c"locationInWindow"),0)
+ Mac.at_point(root(),Mac.sel(c"hitTest:"),Mac.turn_point(msg(root(),c"superview"),Mac.sel(c"convertPoint:fromView:"),q,0),0)
+}
+// A press that Tern answers itself still brings the window to the front, like any other click. With Command held
+// it stays where it is.
+priv fn come_forward(e:u64) needs { Mac } {
+ if yes(win(),c"isKeyWindow") || get(c"drawer")!=0 || msg(e,c"modifierFlags")&1048576!=0 { return }
+ set(win(),c"makeKeyAndOrderFront:",0)
+ set(app(),c"activateIgnoringOtherApps:",1)
+}
+// True when nothing floats between the pointer and the page.
+priv fn over_paper(e:u64) -> bool needs { Mac } { let v = touched(e); v!=0 && yes(v,c"isDescendantOf:",pdf()) }
+priv fn mouse_down(obj:u64,cmd:u64,e:u64) -> bool needs { Mac } {
+ forget(c"tip:",get(c"tipFor"))
+ remove(c"tip")
+ if raised(c"asking") { return false }
+ if is_a(focused(),c"TernButton") { focus(0) }
+ let panel = get(c"settings")
+ if panel!=0 && !within(panel,e) { settings_close(); return true }
+ if get(c"pageField")!=0 && !within(get(c"jump"),e) { page_done(false) }
+ if get(c"markBar")!=0 && !within(get(c"markBar"),e) { remove(c"markBar") }
+ if get(c"note")!=0 && !within(get(c"note"),e) { note_close(true) }
+ let v = row_under(e)
+ if v!=0 { come_forward(e); rail_press(e,v); return true }
+ // The title bar reaches over the header and a little below it, and in a window behind others it keeps every
+ // click for itself. So a press goes straight to the cell it lands on, the same way everywhere.
+ let on = touched(e)
+ if is_a(on,c"TernButton") || is_a(on,c"TernKnob") {
+  come_forward(e)
+  if is_a(on,c"TernKnob") || yes(on,c"isEnabled") { set(on,c"mouseDown:",e) }
+  return true
+ }
+ if doc()==0 || !over_paper(e) { return false }
+ let u = under(e)
+ let had = has_words()
+ if mark_kind(u.mark)==4 { note_card(u.page,u.mark,Mac.rect(u.mark,Mac.sel(c"bounds"),0)); return true }
+ set_hidden(c"selection",true)
+ let start = spot(e,root())
+ // PDFKit runs its own drag loop, so the selection is final when this returns.
+ Mac.forward(Super{receiver:obj,parent:Mac.cls(c"NSWindow")},cmd,e)
+ if doc()==0 { return true }
+ if has_words() { if raised(c"marking") { mark_words(9) } else { selection_bar() } }
+ else if !had && mark_kind(u.mark)>0 {
+  let now = Mac.point(win(),Mac.sel(c"mouseLocationOutsideOfEventStream"),0)
+  let end = Mac.turn_point(root(),Mac.sel(c"convertPoint:fromView:"),now,0)
+  if (end.x-start.x).abs()<4.0 && (end.y-start.y).abs()<4.0 { mark_bar(u.mark,u.page) }
+ }
+ true
+}
+priv fn event(obj:u64,cmd:u64,e:u64) needs { Mac } {
+ let kind = msg(e,c"type")
+ if kind==1 && msg(e,c"modifierFlags")&262144==0 && mouse_down(obj,cmd,e) { return }
+ if (kind==3 || (kind==1 && msg(e,c"modifierFlags")&262144!=0)) && context(e) { return }
+ if kind==10 && !raised(c"asking") && key_down(e) { return }
+ if kind==1 { take_up(field_under(e)) }
+ if kind==30 { keep(c"fit",0) }
+ Mac.forward(Super{receiver:obj,parent:Mac.cls(c"NSWindow")},cmd,e)
+}
+priv fn act(obj:u64,cmd:u64,arg:u64) needs { Mac } {
+ if cmd==Mac.sel(c"sendEvent:") { event(obj,cmd,arg) }
+ else if cmd==Mac.sel(c"action:") { run(msg(arg,c"tag"),arg) }
+ else if cmd==Mac.sel(c"scrolled:") { scrolled() }
+ else if cmd==Mac.sel(c"railed:") { rail_fill(false) }
+ else if cmd==Mac.sel(c"setCursorForAreaOfInterest:") { cursor_on_paper(obj,cmd,arg) }
+ // PDFKit would use the system's accent, and after dark a navy one under black words on white paper.
+ else if cmd==Mac.sel(c"setCurrentSelection:") {
+  if arg!=0 { set(arg,c"setColor:",color(on_paper(CHOSEN))) }
+  Mac.forward(Super{receiver:obj,parent:Mac.cls(c"PDFView")},cmd,arg)
+ }
+ else if cmd==Mac.sel(c"cursorUpdate:") {
+  let hand = if msg(obj,c"tag")>=ROWS { c"openHandCursor" } else { c"pointingHandCursor" }
+  set(msg(Mac.cls(c"NSCursor"),if is_a(obj,c"TernButton") && yes(obj,c"isEnabled") { hand } else { c"arrowCursor" }),c"set")
+ }
+ else if cmd==Mac.sel(c"mouseEntered:") || cmd==Mac.sel(c"mouseExited:") { pointer(obj,cmd==Mac.sel(c"mouseEntered:")) }
+ else if cmd==Mac.sel(c"mouseDown:") {
+  if is_a(obj,c"TernKnob") { knob_drag(arg); return }
+  if !is_a(obj,c"TernButton") { return }
+  pin(obj,c"down",number(1))
+  paint(obj)
+  press(obj)
+  Mac.forward(Super{receiver:obj,parent:Mac.cls(c"NSButton")},cmd,arg)
+  pin(obj,c"down",0)
+  if msg(obj,c"window")!=0 { paint(obj) }
+ }
+ else if cmd==Mac.sel(c"windowDidResize:") { reflow(true) }
+ else if cmd==Mac.sel(c"windowWillEnterFullScreen:") { set(win(),c"setToolbar:",0) }
+ else if cmd==Mac.sel(c"windowDidEnterFullScreen:") { reflow(true) }
+ else if cmd==Mac.sel(c"windowDidExitFullScreen:") { set(win(),c"setToolbar:",get(c"strip")); reflow(true) }
+ else if cmd==Mac.sel(c"changed:") { refresh(); if finding() { paint_hits() } }
+ else if cmd==Mac.sel(c"tip:") { tip(arg) }
+ else if cmd==Mac.sel(c"untoast:") { remove(c"toast") }
+ else if cmd==Mac.sel(c"rest:") { knob_rest() }
+ else if cmd==Mac.sel(c"readDone:") { read_done(arg) }
+ else if cmd==Mac.sel(c"recount:") { if finding() { recount() } }
+ else if cmd==Mac.sel(c"pictured:") { pictured(arg) }
+ else if cmd==Mac.sel(c"covered:") { covered(arg) }
+ else if cmd==Mac.sel(c"landedBird:") { remove(c"shade") }
+ else if cmd==Mac.sel(c"draggingExited:") || cmd==Mac.sel(c"draggingEnded:") { remove(c"drop") }
+ else if cmd==Mac.sel(c"dock:") { set(msg(Mac.cls(c"NSDocumentController"),c"sharedDocumentController"),c"noteNewRecentDocumentURL:",arg) }
+ else if cmd==Mac.sel(c"first:") { if arg==doc() { trim(); apply_fit(); go(0) } }
+ else if cmd==Mac.sel(c"quiet:") { sharpen_pen() }
+ else if cmd==Mac.sel(c"settled:") { settled() }
+ else if cmd==Mac.sel(c"icon:") { icon_apply() }
+ else if cmd==Mac.sel(c"controlTextDidChange:") { let f = msg(arg,c"object"); one_line(f); if f==get(c"query") { asked() } }
+ // AppKit is still walking the views when it reports a new appearance, so they are replaced afterwards.
+ else if cmd==Mac.sel(c"viewDidChangeEffectiveAppearance") { if obj==root() { forget(c"themed:",0); after(0.0,c"themed:",0) } }
+ else if cmd==Mac.sel(c"themed:") {
+  if raised(c"asking") || raised(c"menu") || raised(c"lifting") { after(0.3,c"themed:",0) }
+  else if raised(c"stale") || count_of(get(c"night"))!=bit(dark()) { raise(c"stale",false); restyle() }
+ }
+ else if cmd==Mac.sel(c"clarity:") {
+  if get(c"feather")!=0 && frosted()!=(pinned(get(c"feather"),c"lens")!=0) { raise(c"stale",true); forget(c"themed:",0); after(0.0,c"themed:",0) }
+ }
+ else if cmd==Mac.sel(c"witness:") { keep(c"pressed",arg) }
+ else if cmd==Mac.sel(c"revert:") {
+  keep(c"restore",item(arg,3))
+  edit(count_of(item(arg,0)),item(arg,1),item(arg,2))
+  keep(c"restore",0)
+ }
+}
+priv fn pointer(v:u64,enter:bool) needs { Mac } {
+ if is_a(v,c"TernKnob") {
+  pin(v,c"over",if enter { number(1) } else { 0u64 })
+  if enter { forget(c"rest:",0); set_real(v,c"setAlphaValue:",1.0) } else { after(0.5,c"rest:",0) }
+  return
+ }
+ if raised(c"menu") || raised(c"lifting") { return }
+ let t = msg(v,c"tag")
+ hover(v,enter)
+ if t>=ROWS { row_paint(v) }
+ else if pinned(v,c"tilt")!=0 { home_hover(v,enter) }
+}
+priv fn cursor_on_paper(obj:u64,cmd:u64,area:u64) needs { Mac } {
+ let q = Mac.point(win(),Mac.sel(c"mouseLocationOutsideOfEventStream"),0)
+ let v = Mac.at_point(root(),Mac.sel(c"hitTest:"),Mac.turn_point(msg(root(),c"superview"),Mac.sel(c"convertPoint:fromView:"),q,0),0)
+ if v!=0 && yes(v,c"isDescendantOf:",obj) { Mac.forward(Super{receiver:obj,parent:Mac.cls(c"PDFView")},cmd,area) }
+}
+@c_fn("tern_action")
+pub fn on_action(obj:u64,cmd:u64,arg:u64) { provide { Mac } { act(obj,cmd,arg) } }
+@c_fn("tern_work")
+pub fn on_work(obj:u64,cmd:u64,arg:u64) {
+ provide { Mac } {
+  if cmd==Mac.sel(c"picture:") { picture(obj,arg) }
+  else if cmd==Mac.sel(c"cover:") { cover(obj,arg) }
+  else if cmd==Mac.sel(c"lay:") { icon_lay(count_of(arg)) }
+  else if cmd==Mac.sel(c"driver:") { set(Mac.drivers(),c"release") }
+  else if cmd==Mac.sel(c"typeface:") { let _ = Mac.register_font(resource(c"TernText",c"ttc"),1,0) }
+  else { read_chunk(obj,arg) }
+ }
+}
+@c_fn("tern_answer")
+pub fn on_answer(_obj:u64,cmd:u64,a:u64,b:u64,c:u64) -> u64 {
+ provide { Mac } {
+  if cmd==Mac.sel(c"validateMenuItem:") { return bit(allowed(msg(a,c"tag"))) }
+  if cmd==Mac.sel(c"control:textView:doCommandBySelector:") { return bit(typed_command(a,c)) }
+  if cmd==Mac.sel(c"classForAnnotationType:") { return if same(a,c"Text") { Mac.cls(c"TernNote") } else { Mac.cls(c"PDFAnnotation") } }
+  if cmd==Mac.sel(c"draggingEntered:") || cmd==Mac.sel(c"performDragOperation:") {
+   let url = msg(Mac.cls(c"NSURL"),c"URLFromPasteboard:",msg(a,c"draggingPasteboard"))
+   if raised(c"asking") || !yes(url,c"isFileURL") || !same(msg(msg(url,c"pathExtension"),c"lowercaseString"),c"pdf") { return 0 }
+   if cmd==Mac.sel(c"draggingEntered:") { drop_show(url); return 1 }
+   remove(c"drop")
+   return bit(show(url))
+  }
+  // PDFKit would show a note's words in a system tooltip.
+  if cmd==Mac.sel(c"toolTip") { return 0 }
+  if cmd==Mac.sel(c"windowShouldClose:") { run(28,0); return 0 }
+  if cmd==Mac.sel(c"applicationShouldTerminate:") { let leave = safe_close(); if leave { icon_wait() }; return bit(leave) }
+  if cmd==Mac.sel(c"application:openFile:") { return bit(show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",b))) }
+  if cmd==Mac.sel(c"applicationSupportsSecureRestorableState:") { return 1 }
+  0
+ }
+}
+@c_fn("tern_true") pub fn on_true(_obj:u64,_cmd:u64) -> u64 { 1 }
+@c_fn("tern_ghost") pub fn on_ghost(_obj:u64,_cmd:u64,move _p:Point) -> u64 { 0 }
+@c_fn("tern_measure") pub fn on_measure(_obj:u64,_cmd:u64,_a:u64,_b:u64) -> f64 { 0.0 }
+@c_fn("tern_focus") pub fn on_focus(obj:u64,cmd:u64) -> u64 { provide { Mac } { focus_moved(obj,cmd) } }
+@c_fn("tern_rest") pub fn on_rest(obj:u64,_cmd:u64,move r:Box) -> Box { provide { Mac } { rest_at(obj,r) } }
+@c_fn("tern_draw") pub fn on_draw(obj:u64,_cmd:u64,_box:u64,context:u64) { provide { Mac } { draw_note(obj,context) } }
+priv fn grow(parent:std.ffi.CStr,name:std.ffi.CStr) -> u64 needs { Mac } { Mac.allocate(Mac.cls(parent),name,0) }
+priv fn does(cls:u64,selectors:[std.ffi.CStr]) needs { Mac } { for s in selectors { let _ = Mac.add(cls,Mac.sel(s),Mac.action(),c"v@:@") } }
+priv fn answers(cls:u64,s:std.ffi.CStr,shape:std.ffi.CStr) needs { Mac } { let _ = Mac.add_answer(cls,Mac.sel(s),Mac.answer(),shape) }
+priv fn truly(cls:u64,s:std.ffi.CStr) needs { Mac } { let _ = Mac.add_true(cls,Mac.sel(s),Mac.truth(),c"B@:") }
+priv fn classes() -> u64 needs { Mac } {
+ let ghost = c"@@:{CGPoint=dd}"
+ let v = grow(c"NSView",c"TernView")
+ truly(v,c"isFlipped")
+ does(v,[c"mouseDown:",c"viewDidChangeEffectiveAppearance"])
+ Mac.register(v)
+ let head = grow(c"TernView",c"TernHead")
+ truly(head,c"mouseDownCanMoveWindow")
+ Mac.register(head)
+ let scrim = grow(c"TernView",c"TernScrim")
+ does(scrim,[c"cursorUpdate:"])
+ Mac.register(scrim)
+ let g = grow(c"TernView",c"TernGhost")
+ let _ = Mac.add_ghost(g,Mac.sel(c"hitTest:"),Mac.ghost(),ghost)
+ Mac.register(g)
+ let knob = grow(c"TernView",c"TernKnob")
+ does(knob,[c"mouseEntered:",c"mouseExited:"])
+ Mac.register(knob)
+ let label = grow(c"NSTextField",c"TernLabel")
+ let _ = Mac.add_ghost(label,Mac.sel(c"hitTest:"),Mac.ghost(),ghost)
+ Mac.register(label)
+ let button = grow(c"NSButton",c"TernButton")
+ does(button,[c"cursorUpdate:",c"mouseDown:",c"mouseEntered:",c"mouseExited:"])
+ for s in [c"becomeFirstResponder",c"resignFirstResponder"] { let _ = Mac.add_true(button,Mac.sel(s),Mac.focus(),c"B@:") }
+ Mac.register(button)
+ let bar = grow(c"NSScroller",c"TernScroller")
+ Mac.register(bar)
+ let _ = Mac.add_measure(Mac.meta(bar),Mac.sel(c"scrollerWidthForControlSize:scrollerStyle:"),Mac.measure(),c"d@:Qq")
+ let paper = grow(c"PDFView",c"TernPaper")
+ answers(paper,c"menuForEvent:",c"@@:@")
+ let _ = Mac.add(paper,Mac.sel(c"setCursorForAreaOfInterest:"),Mac.action(),c"v@:q")
+ does(paper,[c"setCurrentSelection:"])
+ Mac.register(paper)
+ let _ = Mac.swap_rest(Mac.cls(c"PDFClipView"),Mac.sel(c"constrainBoundsRect:"),Mac.rest(),c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+ let note = grow(c"PDFAnnotation",c"TernNote")
+ let _ = Mac.add_draw(note,Mac.sel(c"drawWithBox:inContext:"),Mac.draw(),c"v@:q^{CGContext=}")
+ answers(note,c"toolTip",c"@@:")
+ Mac.register(note)
+ let w = grow(c"NSWindow",c"TernWindow")
+ does(w,[c"sendEvent:",c"draggingExited:",c"draggingEnded:"])
+ answers(w,c"draggingEntered:",c"Q@:@")
+ answers(w,c"performDragOperation:",c"B@:@")
+ Mac.register(w)
+ let main = grow(c"NSObject",c"TernController")
+ does(main,[c"action:",c"revert:",c"scrolled:",c"railed:",c"changed:",c"tip:",c"untoast:",c"rest:",c"readDone:",c"recount:",c"pictured:",c"covered:",c"landedBird:",c"dock:",c"first:",c"quiet:",c"settled:",c"icon:",c"themed:",c"clarity:",c"controlTextDidChange:",c"windowDidResize:",c"windowWillEnterFullScreen:",c"windowDidEnterFullScreen:",c"windowDidExitFullScreen:",c"witness:"])
+ for s in [c"picture:",c"cover:",c"read:",c"lay:",c"driver:",c"typeface:"] { let _ = Mac.add(main,Mac.sel(s),Mac.work(),c"v@:@") }
+ for s in [c"validateMenuItem:",c"windowShouldClose:",c"applicationSupportsSecureRestorableState:"] { answers(main,s,c"B@:@") }
+ answers(main,c"applicationShouldTerminate:",c"Q@:@")
+ answers(main,c"application:openFile:",c"B@:@@")
+ answers(main,c"control:textView:doCommandBySelector:",c"B@:@@:")
+ answers(main,c"classForAnnotationType:",c"#@:@")
+ Mac.register(main)
+ main
+}
+priv fn hide_proxy() needs { Mac } { let icon = msg(win(),c"standardWindowButton:",4); if icon!=0 { set(icon,c"setHidden:",1) } }
+// The first window waits for the typeface and for the graphics driver, and neither needs the main thread.
+// So both load while AppKit wakes up.
+priv fn head_start(boss:u64) -> u64 needs { Mac } {
+ let lane = fresh(c"NSOperationQueue")
+ set(lane,c"setQualityOfService:",33)
+ for s in [c"driver:",c"typeface:"] { set(lane,c"addOperation:",auto(msg(alloc(c"NSInvocationOperation"),c"initWithTarget:selector:object:",boss,Mac.sel(s),0))) }
+ lane
+}
+priv fn setup(checking:bool) needs { Mac } {
+ let boss = msg(classes(),c"new")
+ let early = head_start(boss)
+ // While it checks itself the app cannot become active, so it never takes the keyboard from anyone.
+ set(app(),c"setActivationPolicy:",if checking { 2 } else { 0 })
+ set(app(),c"setDelegate:",boss)
+ if checking { keep(c"drawer",fresh(c"NSMutableDictionary")) }
+ // A search field is no login form. Left alone, macOS starts its password service for it.
+ set(msg(Mac.cls(c"NSUserDefaults"),c"standardUserDefaults"),c"registerDefaults:",msg(Mac.cls(c"NSDictionary"),c"dictionaryWithObject:forKey:",number(0),ns(c"NSAutoFillHeuristicControllerEnabled")))
+ let w = Mac.frame(alloc(c"TernWindow"),Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),box(0.0,0.0,1120.0,772.0),32783,2,0)
+ keep(c"window",auto(w))
+ keep(c"history",fresh(c"NSUndoManager"))
+ set(get(c"history"),c"setLevelsOfUndo:",80)
+ set(w,c"setReleasedWhenClosed:",0)
+ set(w,c"setTitle:",ns(c"Tern"))
+ set(w,c"setTitleVisibility:",1)
+ set(w,c"setTitlebarAppearsTransparent:",1)
+ // An empty toolbar gives the window its larger corners and sets the traffic lights on the header's center line.
+ let strip = auto(msg(alloc(c"NSToolbar"),c"initWithIdentifier:",ns(c"Tern")))
+ set(strip,c"setShowsBaselineSeparator:",0)
+ keep(c"strip",strip)
+ set(w,c"setToolbarStyle:",3)
+ set(w,c"setToolbar:",strip)
+ set(w,c"setTitlebarSeparatorStyle:",1)
+ let content = auto(Mac.frame(alloc(c"TernView"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,1120.0,772.0),0,0,0))
+ set(content,c"setWantsLayer:",1)
+ set(w,c"setContentView:",content)
+ let _ = Mac.pair(w,Mac.sel(c"setContentMinSize:"),540.0,400.0,0)
+ set(w,c"registerForDraggedTypes:",one(ns(c"public.file-url")))
+ set(w,c"center")
+ if !checking { set(w,c"setFrameAutosaveName:",ns(c"TernWorkspace")) }
+ set(w,c"setDelegate:",ctl())
+ set(early,c"waitUntilAllOperationsAreFinished")
+ restyle()
+}
+pub fn main() {
+ provide { Mac } {
+  let start = Mac.now()
+  let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
+  let flag = msg(msg(msg(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"arguments"),c"lastObject")
+  let checking = same(flag,c"--verify")
+  setup(checking)
+  // Files that launched the app arrive in here, so a document never waits behind an empty desk.
+  set(app(),c"finishLaunching")
+  if checking || same(flag,c"--sample") { run(2,0) }
+  if doc()==0 { make_home() }
+  if checking { set(win(),c"orderBack:",0) } else { set(win(),c"makeKeyAndOrderFront:",0); set(app(),c"activateIgnoringOtherApps:",1) }
+  set(win(),c"displayIfNeeded")
+  if same(flag,c"--bench") { Mac.print(scalar((Mac.now()-start)*1000.0)); Mac.stop(0) }
+  menu_bar()
+  set(pool,c"drain")
+  if checking { verify() }
+  if doc()==0 { home_settle(); flyover() }
+  if pref(c"Icon")!=0 && icon_gone() { after(1.0,c"icon:",0) }
+  set(app(),c"run")
+ }
+}

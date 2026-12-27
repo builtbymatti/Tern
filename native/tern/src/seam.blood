@@ -1,0 +1,139 @@
+namespace tern
+// Seams: the places where paper runs on beneath Tern's own surface, under the header and beside the rail. It
+// goes out of focus before it goes out of sight, so no line of text is ever cut. One strip carries two ramps.
+// The lens is a blur whose radius grows from nothing. The veil is the desk's own colour rising over it, so that
+// whatever stands on top stays readable whatever page passes below.
+// The window server draws the lens on the GPU from a mask made once. Scrolling costs Tern itself nothing.
+priv const LENS:f64 = 20.0
+priv const SIDE:f64 = 36.0
+// Flat at both ends, so a ramp has no line where it starts or stops.
+priv fn soften(t:f64) -> f64 { let x = hold(t,0.0,1.0); x*x*x*(x*(x*6.0-15.0)+10.0) }
+// How far each has come at a share of the way from open paper (0) to the far edge (1). White paper under a dark
+// desk is a lamp, so after dark the veil closes sooner.
+priv fn lens_at(t:f64) -> f64 { let x = hold(t/0.95,0.0,1.0); x*x*(0.6+0.4*x) }
+priv fn veil_at(t:f64,night:bool) -> f64 { if night { soften((t-0.04)/0.8) } else { soften((t-0.05)/0.86) } }
+// Someone who asked the system for less transparency gets a solid header that ends in a fade. The choice can
+// change at any time, so Tern listens for it. `plain` is how the checks ask for the same thing.
+priv fn frosted() -> bool needs { Mac } {
+ let space = msg(Mac.cls(c"NSWorkspace"),c"sharedWorkspace")
+ if !raised(c"minding") {
+  raise(c"minding",true)
+  set(msg(space,c"notificationCenter"),c"addObserver:selector:name:object:",ctl(),Mac.sel(c"clarity:"),ns(c"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"),0)
+ }
+ !raised(c"plain") && !yes(space,c"accessibilityDisplayShouldReduceTransparency")
+}
+// The window server's own progressive blur. It is not a documented interface, so it is looked up by name and
+// never assumed. Without it the header is solid as well.
+priv fn lens(across:bool) -> u64 needs { Mac } {
+ if !frosted() { return 0 }
+ let kind = Mac.cls(c"CAFilter")
+ if kind==0 || Mac.cls(c"CABackdropLayer")==0 || !yes(kind,c"respondsToSelector:",Mac.sel(c"filterWithType:")) { return 0 }
+ let f = msg(kind,c"filterWithType:",ns(c"variableBlur"))
+ if f==0 || !yes(f,c"respondsToSelector:",Mac.sel(c"inputKeys")) { return 0 }
+ let keys = msg(f,c"inputKeys")
+ for k in [c"inputRadius",c"inputMaskImage",c"inputNormalizeEdges"] { if !yes(keys,c"containsObject:",ns(k)) { return 0 } }
+ set(f,c"setValue:forKey:",scalar(LENS),ns(c"inputRadius"))
+ set(f,c"setValue:forKey:",mask(across),ns(c"inputMaskImage"))
+ set(f,c"setValue:forKey:",number(1),ns(c"inputNormalizeEdges"))
+ if yes(keys,c"containsObject:",ns(c"inputDither")) { set(f,c"setValue:forKey:",number(1),ns(c"inputDither")) }
+ let l = msg(Mac.cls(c"CABackdropLayer"),c"layer")
+ set(l,c"setFilters:",one(f))
+ l
+}
+// One line of alpha, stretched over the strip: full radius where it is solid, none where it is clear.
+priv fn mask(across:bool) -> u64 needs { Mac } {
+ let key = if across { c"maskAcross" } else { c"maskDown" }
+ if get(key)!=0 { return get(key) }
+ let n:u64 = 256
+ let space = Mac.rgb()
+ let c = Mac.canvas(0,if across { n } else { 1 },if across { 1 } else { n },8,0,space,1)
+ for i in 0..n {
+  // The far edge is the top of the header, where an image has its last line, and the left side of the paper.
+  let at = i.to_f64()
+  let t = (at+0.5)/n.to_f64()
+  Mac.pen_color(c,0.0,0.0,0.0,lens_at(if across { 1.0-t } else { t }))
+  Mac.pen_rect(c,if across { box(at,0.0,1.0,1.0) } else { box(0.0,at,1.0,1.0) })
+ }
+ let image = Mac.canvas_image(c)
+ keep(key,image)
+ for o in [image,c,space] { Mac.let_go(o) }
+ image
+}
+priv fn seam(parent:u64,across:bool) -> u64 needs { Mac } {
+ let v = view(parent,c"TernGhost",box(0.0,0.0,0.0,0.0))
+ set(layer(v),c"setMasksToBounds:",1)
+ let glass = lens(across)
+ if glass!=0 { set(layer(v),c"addSublayer:",glass); pin(v,c"lens",glass) }
+ let veil = msg(Mac.cls(c"CAGradientLayer"),c"layer")
+ let stops = many()
+ let night = dark()
+ let steps:u64 = 24
+ for i in 0..steps+1 {
+  let t = 1.0-i.to_f64()/steps.to_f64()
+  set(stops,c"addObject:",cg(color(desk_hex(night),if glass==0 { soften(t) } else { veil_at(t,night) })))
+ }
+ set(veil,c"setColors:",stops)
+ let _ = Mac.pair(veil,Mac.sel(c"setStartPoint:"),0.0,0.0,0)
+ let _ = Mac.pair(veil,Mac.sel(c"setEndPoint:"),if across { 1.0 } else { 0.0 },if across { 0.0 } else { 1.0 },0)
+ set(layer(v),c"addSublayer:",veil)
+ pin(v,c"veil",veil)
+ v
+}
+// `slid` is how much of the strip has come out from behind the far edge.
+priv fn seam_place(v:u64,r:Box,slid:f64) needs { Mac } {
+ place(v,r)
+ still()
+ for k in [c"lens",c"veil"] { if pinned(v,k)!=0 { set_box(pinned(v,k),c"setFrame:",box(slid-r.w,0.0,r.w,r.h)) } }
+ settle()
+}
+// Under the header there is always a seam. Without a lens the header itself is solid and only its foot fades.
+priv fn head_seam() needs { Mac } {
+ let v = get(c"feather")
+ if v==0 { return }
+ let w = bounds_of(root()).w
+ let top:f64 = if pinned(v,c"lens")==0 { HEAD } else { 0.0 }
+ seam_place(v,box(0.0,top,w,TOP-top),w)
+}
+// How far paper reaches under the rail. The strip comes out exactly that far: an edge that is in view stays
+// sharp, nothing pops in while zooming, and paper that fits has no seam here at all.
+priv fn under_rail() -> f64 needs { Mac } {
+ let c = bounds_of(clip())
+ if c.x<=0.0 || !rail_open() { return 0.0 }
+ // Sheets can differ in width, so the neighbours count too. PDFKit's own list of visible pages runs late.
+ let i = here()
+ let left = c.x
+ for k in (if i>0 { i-1 } else { 0 })..std.num.min(i+2,pages()) { left=low(left,sheet_of(page_at(k)).x) }
+ hold((c.x-left)*unit(),0.0,SIDE)
+}
+priv fn side_seam() needs { Mac } {
+ let v = get(c"sideSeam")
+ if v==0 { return }
+ let out = under_rail()
+ set_hidden(c"sideSeam",out==0.0)
+ if out==0.0 { return }
+ let h = bounds_of(root()).h
+ if frame_of(v).h!=h || frame_of(pinned(v,c"veil")).x!=out-SIDE { seam_place(v,box(RAIL,0.0,SIDE,h),out) }
+}
+test "a seam has no line at either end" {
+ for night in [false,true] {
+  assert veil_at(0.0,night)==0.0 && veil_at(1.0,night)==1.0
+  assert veil_at(0.1,night)<0.02 && veil_at(0.95,night)>0.99
+  let last:f64 = 0.0
+  for i in 0..101 { let v = veil_at(i.to_f64()/100.0,night); assert v>last-0.000001 && v-last<0.025; last=v }
+ }
+ assert lens_at(0.0)==0.0 && lens_at(1.0)==1.0
+ // Text is still sharp when it reaches the seam and can no longer be read by the time it passes an icon.
+ assert lens_at(0.1)*LENS<0.2 && lens_at(0.5)*LENS>4.0
+}
+test "whatever page passes below, the header can be read" {
+ for night in [false,true] {
+  for page in [0x000000u64,0xffffff] {
+   // Icons stand between 17 and 35 points from the top, words between 21 and 32.
+   for y in 17..36 {
+    let ground = blend(page,desk_hex(night),veil_at(1.0-y.to_f64()/TOP,night))
+    assert contrast(ink_hex(night),ground)>=3.0
+    if y>=21 && y<=32 { assert contrast(ink_hex(night),ground)>=4.5 }
+   }
+  }
+ }
+}

@@ -1,0 +1,283 @@
+namespace tern
+// An empty desk is still a desk. Light from a window lies across it, and so do the last few documents, as
+// real sheets ready to pick up.
+priv const RECENT:u64 = 200
+priv const SHEET_RATIO:f64 = 0.773
+priv const SPREAD:f64 = 34.0
+priv const NAMES:f64 = 54.0
+priv fn recents() -> u64 needs { Mac } {
+ let list = msg(defaults(),c"objectForKey:",ns(c"Recent"))
+ if is_a(list,c"NSArray") { list } else { many() }
+}
+priv fn remember(url:u64) needs { Mac } {
+ let path = msg(url,c"path")
+ if path==0 || yes(url,c"isEqual:",sample()) { return }
+ let list = many()
+ set(list,c"addObject:",path)
+ let old = recents()
+ for i in 0..count(old) { if count(list)<8 && !yes(item(old,i),c"isEqualToString:",path) { set(list,c"addObject:",item(old,i)) } }
+ set(defaults(),c"setObject:forKey:",list,ns(c"Recent"))
+ if get(c"drawer")==0 { after(1.0,c"dock:",url) }
+}
+priv fn known() -> u64 needs { Mac } {
+ let files = msg(Mac.cls(c"NSFileManager"),c"defaultManager")
+ let all = recents()
+ let out = many()
+ for i in 0..count(all) { if count(out)<4 && yes(files,c"fileExistsAtPath:",item(all,i)) { set(out,c"addObject:",item(all,i)) } }
+ out
+}
+// How large the sheets lie on the desk and how many of them. They share the width before one is left out.
+@derive(Copy)
+priv struct Desk { w:f64, h:f64, shown:u64 }
+priv fn desk_plan(room_w:f64,room_h:f64,n:u64) -> Desk {
+ let room = room_w-72.0+SPREAD
+ let ideal = hold(room_h*0.37,140.0,300.0)*SHEET_RATIO
+ let w = high(low(ideal,room/high(n.to_f64(),1.0)-SPREAD),108.0).round()
+ let fits = high((room/(w+SPREAD)).floor(),1.0).to_u64()
+ Desk{w:w,h:(w/SHEET_RATIO).round(),shown:std.num.min(n,fits)}
+}
+priv fn make_home() needs { Mac } {
+ remove(c"home")
+ let r = bounds_of(root())
+ let home = view(root(),c"TernView",r)
+ keep(c"home",home)
+ set(layer(home),c"setBackgroundColor:",cg(hue(.Desk)))
+ make_light(home)
+ let list = known()
+ let sheets = many()
+ let n = std.num.max(count(list),1)
+ for i in 0..n {
+  let own = count(list)==0
+  let path = if own { msg(sample(),c"path") } else { item(list,i) }
+  let v = tile(home,box(0.0,0.0,100.0,100.0),if own { 2 } else { RECENT+index_in(recents(),path) },SHEET,CARD_R)
+  let body = slab(layer(v),box(0.0,0.0,10.0,10.0),color(PAPER),4.0)
+  let pic = slab(body,box(0.0,0.0,10.0,10.0),0,4.0)
+  set(pic,c"setMasksToBounds:",1)
+  pin(v,c"body",body)
+  pin(v,c"pic",pic)
+  pin(v,c"path",path)
+  pin(v,c"ratio",scalar(SHEET_RATIO))
+  pin(v,c"tilt",scalar(lean(i)))
+  still()
+  set(body,c"setValue:forKeyPath:",scalar(lean(i)),ns(c"transform.rotation.z"))
+  settle()
+  let name = msg(msg(path,c"lastPathComponent"),c"stringByDeletingPathExtension")
+  let place_name = if own { ns(c"Sample document") } else { msg(msg(path,c"stringByDeletingLastPathComponent"),c"lastPathComponent") }
+  pin(v,c"words",words(v,name,0.0,0.0,10.0,14.0,.Ink,5,1))
+  pin(v,c"rest",words(v,place_name,0.0,0.0,10.0,12.0,.Soft,4,1))
+  set(v,c"setAccessibilityLabel:",join(ns(c"Open "),name))
+  set(sheets,c"addObject:",v)
+  // A cover that was drawn before is there at once. It is still drawn again, in case the file has changed.
+  let seen = msg(shelf(),c"objectForKey:",path)
+  if seen!=0 { wear(v,seen) }
+  let job = many()
+  set(job,c"addObject:",msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
+  set(job,c"addObject:",v)
+  enqueue(lane_of(c"covers",2),c"cover:",job)
+ }
+ keep(c"sheets",sheets)
+ let open = worded(home,box(0.0,0.0,190.0,44.0),ns(c""),1,SOLID)
+ round_to(layer(open),12.0)
+ place(pinned(open,c"words"),box(22.0,label_top(22.0,15.0),100.0,label_height(15.0)))
+ let title = pinned(open,c"words")
+ set(title,c"setFont:",font(15.0,5))
+ set(title,c"setStringValue:",ns(c"Open a PDF"))
+ set(title,c"setAlignment:",0)
+ let key = words(open,ns(c"⌘O"),130.0,22.0,40.0,14.0,.OnInk,4,2)
+ set_real(key,c"setAlphaValue:",0.62)
+ set(open,c"setAccessibilityLabel:",ns(c"Open a PDF"))
+ keep(c"primary",open)
+ keep(c"dropWords",words(home,ns(c"or drop one anywhere on the desk"),0.0,0.0,300.0,14.0,.Soft,4,1))
+ keep(c"homeSettings",cell(home,0.0,8.0,.Settings,c"Settings",16,c"⌘,"))
+ home_layout()
+}
+// Afternoon light through a window with two rows of tall panes. It comes from the upper left, reaches down to
+// the right, and is softer and weaker the further it has travelled. Only layers with blurred shapes: nothing
+// is drawn again unless the window changes size.
+priv fn make_light(home:u64) needs { Mac } {
+ let host = view(home,c"TernGhost",bounds_of(home))
+ keep(c"light",host)
+ for k in [c"near",c"far"] {
+  let l = msg(Mac.cls(c"CALayer"),c"layer")
+  set(l,c"setShadowColor:",cg(color(PAPER)))
+  let _ = Mac.pair(l,Mac.sel(c"setShadowOffset:"),0.0,0.0,0)
+  set(layer(host),c"addSublayer:",l)
+  pin(host,k,l)
+ }
+}
+priv fn pane(p:u64,x:f64,y:f64,w:f64,h:f64,lean:f64) needs { Mac } {
+ Mac.path_move(p,0,x+y*lean,y)
+ Mac.path_line(p,0,x+w+y*lean,y)
+ Mac.path_line(p,0,x+w+(y+h)*lean,y+h)
+ Mac.path_line(p,0,x+(y+h)*lean,y+h)
+ Mac.path_close(p)
+}
+priv fn light_layout(r:Box) needs { Mac } {
+ let host = get(c"light")
+ if host==0 { return }
+ place(host,r)
+ let night = dark()
+ let w = high(r.w*0.17,130.0)
+ let h = r.h*0.56
+ still()
+ for (k,row,blur,strength) in [(c"near",0.0f64,9.0f64,if night { 0.05f64 } else { 0.72 }),(c"far",1.0,15.0,if night { 0.032 } else { 0.5 })] {
+  let l = pinned(host,k)
+  let p = Mac.path_new()
+  for i in 0..3u64 { pane(p,r.w*0.2+i.to_f64()*(w+18.0),-h*0.18+row*(h+18.0),w,h,0.46) }
+  set(l,c"setShadowPath:",p)
+  Mac.path_free(p)
+  set_real(l,c"setShadowRadius:",blur)
+  Mac.small(l,Mac.sel(c"setShadowOpacity:"),strength.to_f32())
+ }
+ settle()
+}
+priv fn index_in(list:u64,path:u64) -> u64 needs { Mac } { for i in 0..count(list) { if yes(item(list,i),c"isEqualToString:",path) { return i } }; 0 }
+// Laid down by hand, not by a grid. The angles are fixed so the desk looks the same every time.
+priv fn lean(i:u64) -> f64 { match i%4 { 0 => -0.028, 1 => 0.017, 2 => -0.011, _ => 0.03 } }
+priv fn shelf() -> u64 needs { Mac } {
+ if get(c"shelf")==0 { let c = fresh(c"NSCache"); set(c,c"setCountLimit:",12); keep(c"shelf",c) }
+ get(c"shelf")
+}
+// A sheet keeps its page's own proportions. All of them stand on one line, and so do their names.
+priv fn sheet_layout(v:u64) needs { Mac } {
+ let size = bounds_of(v)
+ let slot_w = size.w-24.0
+ let slot_h = size.h-NAMES-10.0
+ let ratio = scalar_of(pinned(v,c"ratio"))
+ let w = low(slot_w,slot_h*ratio).round()
+ let h = (w/ratio).round()
+ let body = pinned(v,c"body")
+ let flat = box(0.0,0.0,w,h)
+ still()
+ set_box(body,c"setBounds:",flat)
+ let _ = Mac.pair(body,Mac.sel(c"setPosition:"),12.0+slot_w/2.0,10.0+slot_h-h/2.0,0)
+ set_box(pinned(v,c"pic"),c"setFrame:",flat)
+ cast(body,flat,4.0,12.0,10.0,if dark() { 0.42 } else { 0.14 },4.0)
+ settle()
+ place(pinned(v,c"words"),box(0.0,label_top(size.h-NAMES+24.0,14.0),size.w,label_height(14.0)))
+ place(pinned(v,c"rest"),box(0.0,label_top(size.h-NAMES+43.0,12.0),size.w,label_height(12.0)))
+}
+priv fn home_layout() needs { Mac } {
+ let home = get(c"home")
+ if home==0 || yes(home,c"isHidden") { return }
+ let r = bounds_of(root())
+ place(home,r)
+ light_layout(r)
+ let sheets = get(c"sheets")
+ let n = count(sheets)
+ let plan = desk_plan(r.w,r.h,n)
+ let tall = 10.0+plan.h+NAMES
+ // A short window keeps the open button and lets the sheets go under the edge last.
+ let top = high(HEAD-6.0,((r.h-tall-30.0-44.0-34.0)*0.46).round())
+ let step = plan.w+SPREAD
+ let left = ((r.w-(plan.shown.to_f64()*step-SPREAD))/2.0).round()
+ for i in 0..n {
+  let v = item(sheets,i)
+  set(v,c"setHidden:",bit(i>=plan.shown))
+  place(v,box(left-12.0+step*i.to_f64(),top,plan.w+24.0,tall))
+  sheet_layout(v)
+ }
+ let y = low(top+tall+30.0,r.h-86.0)
+ place(get(c"primary"),box(((r.w-190.0)/2.0).round(),y,190.0,44.0))
+ let d = frame_of(get(c"dropWords"))
+ place(get(c"dropWords"),box(((r.w-300.0)/2.0).round(),label_top(y+68.0,14.0),300.0,d.h))
+ place(get(c"homeSettings"),box(r.w-EDGE-CELL,8.0,CELL,CELL))
+}
+// Background thread: only the first page, only as large as it is shown.
+priv fn cover(me:u64,job:u64) needs { Mac } {
+ let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
+ let d = auto(msg(alloc(c"PDFDocument"),c"initWithURL:",item(job,0)))
+ let p = if d==0 || yes(d,c"isLocked") { 0u64 } else { msg(d,c"pageAtIndex:",0) }
+ if p!=0 {
+  let im = Mac.pair(p,Mac.sel(c"thumbnailOfSize:forBox:"),464.0,600.0,1)
+  let image = msg(im,c"CGImageForProposedRect:context:hints:")
+  if image!=0 { set(job,c"addObject:",image); set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"covered:"),job,0) }
+ }
+ set(pool,c"drain")
+}
+priv fn wear(v:u64,image:u64) needs { Mac } {
+ let pic = pinned(v,c"pic")
+ let first = msg(pic,c"contents")==0
+ pin(v,c"ratio",scalar(Mac.image_width(image).to_f64()/high(Mac.image_height(image).to_f64(),1.0)))
+ sheet_layout(v)
+ still()
+ set(pic,c"setContents:",image)
+ settle()
+ if first && msg(v,c"window")!=0 { tween(pic,c"opacity",scalar(0.0),scalar(1.0),0.16) }
+}
+priv fn covered(job:u64) needs { Mac } {
+ set(shelf(),c"setObject:forKey:",item(job,2),pinned(item(job,1),c"path"))
+ wear(item(job,1),item(job,2))
+}
+priv fn sheet_under(e:u64) -> u64 needs { Mac } {
+ let list = get(c"sheets")
+ for i in 0..count(list) { if within(item(list,i),e) { return item(list,i) } }
+ 0
+}
+priv fn leave_desk(path:u64) needs { Mac } {
+ if path==0 { return }
+ let out = many()
+ let list = recents()
+ for i in 0..count(list) { if !yes(item(list,i),c"isEqualToString:",path) { set(out,c"addObject:",item(list,i)) } }
+ set(defaults(),c"setObject:forKey:",out,ns(c"Recent"))
+ make_home()
+}
+priv fn home_hover(v:u64,over:bool) needs { Mac } {
+ let body = pinned(v,c"body")
+ glide(body,c"transform.rotation.z",if over { 0.0 } else { scalar_of(pinned(v,c"tilt")) })
+ glide(body,c"transform.translation.y",if over { -5.0 } else { 0.0 })
+}
+priv fn home_show(on:bool) needs { Mac } {
+ if on { make_home(); home_settle(); return }
+ remove(c"home")
+ for k in [c"sheets",c"primary",c"dropWords",c"homeSettings",c"light"] { keep(k,0) }
+}
+// The sheets come to rest one after the other. They are readable from the first frame.
+priv fn home_settle() needs { Mac } {
+ let list = get(c"sheets")
+ for i in 0..count(list) { tween(pinned(item(list,i),c"body"),c"transform.translation.y",scalar(-14.0-5.0*i.to_f64()),scalar(0.0),0.34+0.06*i.to_f64()) }
+}
+// The signature: once, at launch, the shadow of a tern crosses the desk. It is only a shadow, so nothing
+// waits for it and nothing is left running afterwards.
+priv fn flyover() needs { Mac } {
+ let home = get(c"home")
+ if home==0 || !motion() { return }
+ let r = bounds_of(root())
+ let host = view(home,c"TernGhost",r)
+ keep(c"shade",host)
+ let span:f64 = 420.0
+ let wing = msg(Mac.cls(c"CAShapeLayer"),c"layer")
+ let path = trace(BIRD)
+ set_box(wing,c"setBounds:",box(0.0,0.0,64.0,44.0))
+ set(wing,c"setShadowPath:",path)
+ Mac.path_free(path)
+ set(wing,c"setShadowColor:",cg(color(COAL)))
+ Mac.small(wing,Mac.sel(c"setShadowOpacity:"),if dark() { 0.32 } else { 0.1 })
+ set_real(wing,c"setShadowRadius:",2.2)
+ let _ = Mac.pair(wing,Mac.sel(c"setShadowOffset:"),0.0,0.0,0)
+ let _ = Mac.pair(wing,Mac.sel(c"setPosition:"),-span,r.h*0.9,0)
+ set(wing,c"setValue:forKeyPath:",scalar(span/64.0),ns(c"transform.scale"))
+ set(layer(host),c"addSublayer:",wing)
+ let way = Mac.path_new()
+ Mac.path_move(way,0,-span*0.7,r.h*0.98)
+ Mac.path_curve(way,0,r.w*0.3,r.h*0.72,r.w*0.62,r.h*0.5,r.w+span*0.7,r.h*0.04)
+ let a = msg(Mac.cls(c"CAKeyframeAnimation"),c"animationWithKeyPath:",ns(c"position"))
+ set(a,c"setPath:",way)
+ Mac.path_free(way)
+ set_real(a,c"setDuration:",3.4)
+ set(a,c"setTimingFunction:",Mac.bezier(Mac.cls(c"CAMediaTimingFunction"),Mac.sel(c"functionWithControlPoints::::"),0.35,0.1,0.5,1.0))
+ set(wing,c"addAnimation:forKey:",a,ns(c"glide"))
+ after(3.5,c"landedBird:",0)
+}
+test "sheets on the desk share the width and never leave the window" {
+ for n in 1..5u64 {
+  for w in [540.0f64,715.0,1120.0,1512.0] {
+   for h in [400.0f64,772.0,944.0] {
+    let p = desk_plan(w,h,n)
+    assert p.shown>=1 && p.shown<=n && p.w>=108.0 && p.h<=300.0
+    assert p.shown.to_f64()*(p.w+SPREAD)-SPREAD<=w-72.0
+   }
+  }
+ }
+ assert desk_plan(1120.0,772.0,4).shown==4 && desk_plan(1120.0,772.0,1).h==286.0
+}

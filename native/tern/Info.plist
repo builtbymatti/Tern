@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Tern</string>
+<key>CFBundleDisplayName</key><string>Tern</string>
+<key>CFBundleExecutable</key><string>Tern</string>
+<key>CFBundleIconFile</key><string>TernBird.icns</string>
+<key>CFBundleIdentifier</key><string>org.ternpdf.Tern</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>PDF</string><key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+<key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string></dict></array>
+</dict></plist>

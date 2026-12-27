@@ -1,0 +1,123 @@
+{
+  "name": "Tern Text",
+  "geometric": 35,
+  "deco": 0,
+  "classic": 0,
+  "humanist": 0,
+  "soft": 0,
+  "gothic": 0,
+  "grotesque": 65,
+  "quirky": 0,
+  "highway": 0,
+  "square": 0,
+  "poster": 0,
+  "wide": 0,
+  "weight": 430,
+  "width": 103,
+  "grade": 0,
+  "slant": 0,
+  "optical": 16,
+  "xHeight": 10,
+  "capHeight": 0,
+  "ascender": 0,
+  "descender": 0,
+  "waist": 0,
+  "squareness": 0,
+  "aperture": 14,
+  "contrast": 0,
+  "stress": 0,
+  "terminal": 0,
+  "stemCut": 0,
+  "roundness": 0,
+  "flare": 0,
+  "traps": 0,
+  "trapWidth": 35,
+  "trapShape": 0,
+  "inner": 0,
+  "corner": 0,
+  "cornerShape": 50,
+  "serif": 0,
+  "serifWeight": 60,
+  "bracket": 0,
+  "dots": 100,
+  "stencil": 0,
+  "spacing": -2,
+  "kerning": 100,
+  "wordSpace": 0,
+  "mono": 0,
+  "features": [
+    "ss03",
+    "ss05"
+  ],
+  "locks": [],
+  "glyphs": {
+    "zero": {
+      "left": -6,
+      "right": -6
+    },
+    "one": {
+      "left": 76,
+      "right": 85
+    },
+    "two": {
+      "left": 10,
+      "right": 10
+    },
+    "three": {
+      "left": 5,
+      "right": 5
+    },
+    "four": {
+      "left": 2,
+      "right": 3
+    },
+    "five": {
+      "left": 2,
+      "right": 2
+    },
+    "six": {
+      "left": 6,
+      "right": 6
+    },
+    "seven": {
+      "left": 32,
+      "right": 28
+    },
+    "eight": {
+      "left": -7,
+      "right": -7
+    },
+    "nine": {
+      "left": 11,
+      "right": 11
+    }
+  },
+  "points": {
+    "one..0": {
+      "2": [
+        -30,
+        -6
+      ],
+      "3": [
+        -36,
+        -8
+      ],
+      "4": [
+        -36,
+        -8
+      ],
+      "5": [
+        -28,
+        -6
+      ],
+      "6": [
+        -12,
+        -2
+      ]
+    }
+  },
+  "pairs": {
+    "t t": 24,
+    "seven four": 34
+  }
+}

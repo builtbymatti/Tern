@@ -1,0 +1,162 @@
+namespace tern
+// Search text and the two kernels that make it fast. These run on background threads, so they only
+// see the buffers they are handed. A folded page is lower case, without accents, with every run of
+// white space as one space, ligatures spelled out and words broken at a line end joined again.
+// `map` gives the original position of each folded unit, so a match always selects the real glyphs.
+priv const LETTERS:str = "aaaaaa.ceeeeiiiidnooooo.ouuuuy..aaaaaa.ceeeeiiiidnooooo.ouuuuy.yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkk.llllllllllnnnnnnnnnoooooo..rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+priv fn blank(c:u16) -> bool { c==32 || (c>=9 && c<=13) || c==0x85 || c==0xa0 || c==0x1680 || (c>=0x2000 && c<=0x200a) || c==0x2028 || c==0x2029 || c==0x202f || c==0x205f || c==0x3000 }
+priv fn silent(c:u16) -> bool { c==0xad || (c>=0x300 && c<=0x36f) || (c>=0x200b && c<=0x200d) || c==0x2060 || c==0xfeff }
+priv fn letter(c:u16) -> bool { (c>=97 && c<=122) || (c>=0xdf && c<=0xff && c!=0xf7) }
+// Up to three units for one: ligatures and the letters that spell out as two.
+priv fn spelled(c:u16) -> str {
+ match c { 0xfb00 => "ff", 0xfb01 => "fi", 0xfb02 => "fl", 0xfb03 => "ffi", 0xfb04 => "ffl", 0xfb05 => "st", 0xfb06 => "st", 0xdf => "ss", 0xc6 => "ae", 0xe6 => "ae", 0x152 => "oe", 0x153 => "oe", 0x132 => "ij", 0x133 => "ij", 0x2026 => "...", _ => "" }
+}
+priv fn plain(c:u16) -> u16 {
+ if c<128 { return if c>=65 && c<=90 { c+32 } else { c } }
+ if c>=0xc0 && c<0x180 { let b = LETTERS.byte((c-0xc0).to_u64()); return if b==46 { c } else { b.to_u16() } }
+ if c>=0x391 && c<=0x3a9 { return c+32 }
+ if c>=0x410 && c<=0x42f { return c+32 }
+ if c>=0x400 && c<=0x40f { return c+80 }
+ if c>=0x1ea0 && c<=0x1ef9 { return if c<0x1eb8 { 97 } else if c<0x1ec8 { 101 } else if c<0x1ecc { 105 } else if c<0x1ee4 { 111 } else if c<0x1ef2 { 117 } else { 121 } }
+ if (c>=0x2018 && c<=0x201b) || c==0x2032 { return 39 }
+ if (c>=0x201c && c<=0x201f) || c==0x2033 || c==0xab || c==0xbb { return 34 }
+ if (c>=0x2010 && c<=0x2015) || c==0x2212 { return 45 }
+ c
+}
+// Returns the folded length times two, plus one when positions moved and the map is needed.
+priv fn fold(src:[u16],mut out:[u16],mut map:[u32]) -> u64 {
+ let n:u64 = 0
+ let moved = false
+ let i:u64 = 0
+ while i<src.len() {
+  let c = src[i]
+  if silent(c) { moved=true; i+=1; continue }
+  if blank(c) {
+   if n==0 || out[n-1]!=32 { out[n]=32; map[n]=i.to_u32(); n+=1 } else { moved=true }
+   i+=1
+   continue
+  }
+  // "infor-⏎mation" is one word.
+  if (c==45 || c==0x2010) && n>0 && letter(out[n-1]) && i+2<src.len() && (src[i+1]==10 || src[i+1]==13) {
+   let j = i+2
+   if j<src.len() && src[j]==10 { j+=1 }
+   if j<src.len() && letter(src[j]) { moved=true; i=j; continue }
+  }
+  let more = spelled(c)
+  if !more.is_empty() {
+   for k in 0..more.len() { out[n]=more.byte(k).to_u16(); map[n]=i.to_u32(); n+=1 }
+   moved=true
+  } else { out[n]=plain(c); map[n]=i.to_u32(); n+=1 }
+  i+=1
+ }
+ n*2+(if moved { 1u64 } else { 0u64 })
+}
+priv fn agrees(hay:[u16],needle:[u16],at:u64) -> bool {
+ for k in 0..needle.len() { if hay[at+k]!=needle[k] { return false } }
+ true
+}
+// Compare sixteen starting points at once by first and last letter, then check the few that survive.
+priv fn next_match(hay:[u16],needle:[u16],from:u64) -> u64 {
+ let m = needle.len()
+ if m==0 || hay.len()<m { return hay.len() }
+ let i = from
+ let first = std.simd.u16x16.splat(needle[0])
+ let last = std.simd.u16x16.splat(needle[m-1])
+ while i+m+15<=hay.len() {
+  let a = std.simd.u16x16.load_slice(hay,i)==first
+  let b = std.simd.u16x16.load_slice(hay,i+m-1)==last
+  let bits = std.simd.boolx16.bitmask(a)&std.simd.boolx16.bitmask(b)
+  while bits!=0 {
+   let at = i+std.u32.trailing_zeros(bits).to_u64()
+   if agrees(hay,needle,at) { return at }
+   bits&=bits-1
+  }
+  i+=16
+ }
+ while i+m<=hay.len() { if hay[i]==needle[0] && agrees(hay,needle,i) { return i }; i+=1 }
+ hay.len()
+}
+// Writes page, start and length for every match, in units of the original text. Returns how many there
+// are even when `out` is too small, so the caller can make room and ask again.
+priv fn collect(hay:[u16],needle:[u16],map:[u32],page:u64,mut out:[u32]) -> u64 {
+ let n:u64 = 0
+ let i = next_match(hay,needle,0)
+ while i<hay.len() {
+  if n*3+3<=out.len() {
+   let end = i+needle.len()-1
+   let a = if map.is_empty() { i.to_u32() } else { map[i] }
+   let z = if map.is_empty() { end.to_u32() } else { map[end] }
+   out[n*3]=page.to_u32()
+   out[n*3+1]=a
+   out[n*3+2]=z-a+1
+  }
+  n+=1
+  i=next_match(hay,needle,i+needle.len())
+ }
+ n
+}
+// The first match on this page or a later one.
+priv fn seek(hits:[u32],page:u64) -> u64 {
+ let a:u64 = 0
+ let b = hits.len()/3
+ while a<b { let m = (a+b)/2; if hits[m*3].to_u64()<page { a=m+1 } else { b=m } }
+ a
+}
+// How the app reaches these from the buffers AppKit owns.
+@c_fn("tern_fold") pub fn c_fold(src:[u16], mut out:[u16], mut map:[u32]) -> u64 { fold(src,mut out,mut map) }
+@c_fn("tern_collect") pub fn c_collect(hay:[u16], needle:[u16], map:[u32], page:u64, mut out:[u32]) -> u64 { collect(hay,needle,map,page,mut out) }
+@c_fn("tern_seek") pub fn c_seek(hits:[u32], page:u64) -> u64 { seek(hits,page) }
+@c_fn("tern_peek") pub fn c_peek(from:[u32], i:u64) -> u64 { if i<from.len() { from[i].to_u64() } else { 0 } }
+priv fn units(s:str) -> Vec<u16> { let v:Vec<u16> = []; for c in s.chars() { v.push(c.to_u16()) }; v }
+priv struct Folded { text:Vec<u16>, map:Vec<u32>, moved:bool }
+priv fn folded(s:str) -> Folded {
+ let src = units(s)
+ let out = Vec.filled<u16>(src.len()*3+1,0)
+ let map = Vec.filled<u32>(src.len()*3+1,0)
+ let r = fold(src,mut out,mut map)
+ out.truncate(r/2)
+ map.truncate(r/2)
+ Folded{text:out,map:map,moved:r%2==1}
+}
+priv fn matches(text:str,query:str) -> Vec<u32> {
+ let a = folded(text)
+ let b = folded(query)
+ let out = Vec.filled<u32>(300,0)
+ let none:Vec<u32> = []
+ let n = if a.moved { collect(a.text,b.text,a.map,7,mut out) } else { collect(a.text,b.text,none,7,mut out) }
+ out.truncate(n*3)
+ out
+}
+test "search ignores case, accents and line breaks" {
+ assert matches("The western façade\nfaces the river","Western Facade faces")==[7u32,4,20]
+ assert matches("ÅNGSTRÖM","angstrom")==[7u32,0,8]
+ assert matches("no such thing","river").is_empty()
+}
+test "ligatures and hyphenated line ends select the original glyphs" {
+ assert matches("an oﬃce","office")==[7u32,3,4]
+ assert matches("more infor-\nmation here","information")==[7u32,5,13]
+ assert matches("a well-known river","well-known")==[7u32,2,10]
+}
+test "repeated matches do not overlap and are all counted" {
+ assert matches("aaaa","aa")==[7u32,0,2,7,2,2]
+ let long = folded("the quick brown fox jumps over the lazy dog and the river runs past the mill")
+ let small:Vec<u32> = [0,0,0]
+ let none:Vec<u32> = []
+ assert collect(long.text,folded("the").text,none,0,mut small)==4
+ assert small[1]==0 && small[2]==3
+}
+test "matches are found at every alignment of the wide compare" {
+ for pad in 0..40u64 {
+  let v:Vec<u16> = []
+  for _ in 0..pad { v.push(120) }
+  for c in units("river") { v.push(c) }
+  let out:Vec<u32> = [0,0,0]
+  let none:Vec<u32> = []
+  assert collect(v,units("river"),none,3,mut out)==1
+  assert out[1].to_u64()==pad
+ }
+}
+test "seek finds the first match on or after a page" {
+ let hits:Vec<u32> = [2,0,1, 2,9,1, 5,0,1, 9,4,1]
+ assert seek(hits,0)==0 && seek(hits,2)==0 && seek(hits,3)==2 && seek(hits,9)==3 && seek(hits,10)==4
+}

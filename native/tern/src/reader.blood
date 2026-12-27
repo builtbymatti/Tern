@@ -1,0 +1,421 @@
+namespace tern
+// The header, the paper and the tray. One function, `reflow`, owns where everything sits.
+priv const WORDS_ZOOM:f64 = 56.0
+priv fn win() -> u64 needs { Mac } { get(c"window") }
+priv fn pdf() -> u64 needs { Mac } { get(c"reader") }
+priv fn doc() -> u64 needs { Mac } { if pdf()==0 { 0 } else { msg(pdf(),c"document") } }
+priv fn pages() -> u64 needs { Mac } { if doc()==0 { 0 } else { msg(doc(),c"pageCount") } }
+priv fn page_at(i:u64) -> u64 needs { Mac } { msg(doc(),c"pageAtIndex:",i) }
+priv fn page() -> u64 needs { Mac } { let p = get(c"contextPage"); if p!=0 { p } else { page_at(here()) } }
+priv fn rail_open() -> bool needs { Mac } {
+ if doc()==0 { return false }
+ if bounds_of(root()).w<NARROW { raised(c"railWanted") } else { pref(c"Side")==0 }
+}
+priv fn make_header() needs { Mac } {
+ let r = bounds_of(root())
+ keep(c"sideSeam",seam(root(),true))
+ keep(c"feather",seam(root(),false))
+ head_seam()
+ let head = view(root(),c"TernHead",box(0.0,0.0,r.w,HEAD))
+ keep(c"head",head)
+ if pinned(get(c"feather"),c"lens")==0 { set(layer(head),c"setBackgroundColor:",cg(hue(.Desk))) }
+ keep(c"sideCell",cell(head,90.0,8.0,.Sidebar,c"Pages",3,c"⌥⌘2"))
+ let title = tile(head,box(134.0,8.0,120.0,CELL),40,QUIET)
+ keep(c"title",title)
+ pin(title,c"words",words(title,ns(c""),11.0,CELL/2.0,60.0,14.0,.Ink,6))
+ set(pinned(title,c"words"),c"setLineBreakMode:",5)
+ let save = tile(head,box(0.0,8.0,122.0,CELL),15,CHOICE)
+ keep(c"saveCell",save)
+ dress(save,.Save,18.0,CELL/2.0)
+ hint(save,c"Save a copy",c"⌘S")
+ pin(save,c"words",words(save,ns(c"Save a copy"),34.0,CELL/2.0,84.0,14.0,.Ink,5))
+ paint(save,false)
+ keep(c"markerCell",cell(head,0.0,8.0,.Marker,c"Highlight",9,c"⇧⌘H"))
+ // While the marker is in your hand, dragging does something else than usual. That has to be hard to miss.
+ pin(get(c"markerCell"),c"picks",number(1))
+ keep(c"noteCell",cell(head,0.0,8.0,.Note,c"Add a note",11,c"⇧⌘N"))
+ keep(c"pagesCell",cell(head,0.0,8.0,.Pages,c"Edit pages",13))
+ keep(c"searchCell",cell(head,0.0,8.0,.Search,c"Find",31,c"⌘F"))
+ keep(c"settingsCell",cell(head,0.0,8.0,.Settings,c"Settings",16,c"⌘,"))
+}
+priv fn make_tray() needs { Mac } {
+ let n = pages()
+ let widest = width_of(join(join(decimal(n),ns(c" / ")),decimal(n)),14.0,5)
+ let pw = high(76.0,widest+22.0)
+ let w = PAD+CELL+pw+CELL+GAP+CELL+WORDS_ZOOM+CELL+PAD
+ let tray = card(root(),box(0.0,0.0,w,CARD))
+ keep(c"tray",tray)
+ let x = PAD
+ keep(c"backCell",cell(tray,x,PAD,.Back,c"Previous page",4,c"⌘["))
+ x+=CELL
+ let jump = tile(tray,box(x,PAD,pw,CELL),25,QUIET)
+ hint(jump,c"Go to page",c"⌘L")
+ keep(c"jump",jump)
+ pin(jump,c"words",words(jump,ns(c""),0.0,CELL/2.0,40.0,14.0,.Ink,5,2))
+ pin(jump,c"rest",words(jump,ns(c""),40.0,CELL/2.0,40.0,14.0,.Soft))
+ x+=pw
+ keep(c"nextCell",cell(tray,x,PAD,.Forward,c"Next page",5,c"⌘]"))
+ x+=CELL+GAP
+ let _ = cell(tray,x,PAD,.Less,c"Zoom out",6,c"⌘−")
+ x+=CELL
+ let zoom = worded(tray,box(x,PAD,WORDS_ZOOM,CELL),ns(c""),8,QUIET)
+ hint(zoom,c"Fit width",c"⌘0")
+ keep(c"zoom",zoom)
+ x+=WORDS_ZOOM
+ let _ = cell(tray,x,PAD,.More,c"Zoom in",7,c"⌘+")
+}
+priv fn number_seat(jump:u64,current:u64) needs { Mac } {
+ let a = width_of(current,14.0,5)
+ let rest = join(ns(c"/ "),decimal(pages()))
+ let b = width_of(rest,14.0)
+ let left = ((bounds_of(jump).w-a-b)/2.0).round()
+ let y = label_top(CELL/2.0,14.0)
+ set(pinned(jump,c"words"),c"setStringValue:",current)
+ place(pinned(jump,c"words"),box(left,y,a,label_height(14.0)))
+ set(pinned(jump,c"rest"),c"setStringValue:",rest)
+ place(pinned(jump,c"rest"),box(left+a,y,b,label_height(14.0)))
+}
+// The paper scrolls under the header and over the tray. A position is a depth: points from the top edge of
+// the first sheet at the current zoom, so depth 0 puts that edge right below the header. PDFKit's own space
+// is scaled and its y axis points up. The functions down to `scroll_to` are the only ones that know it.
+priv fn sheets() -> u64 needs { Mac } { msg(pdf(),c"documentView") }
+priv fn scroller() -> u64 needs { Mac } { msg(sheets(),c"enclosingScrollView") }
+priv fn clip() -> u64 needs { Mac } { msg(scroller(),c"contentView") }
+priv fn unit() -> f64 needs { Mac } { let c = clip(); let b = bounds_of(c).h; if b>0.0 { frame_of(c).h/b } else { 1.0 } }
+priv fn page_gap() -> f64 needs { Mac } { if pref(c"Compact")==0 { 9.0 } else { 1.0 } }
+// PDFKit repeats the gap between pages outside the first and the last one. That is not paper.
+priv fn rim() -> f64 needs { Mac } { if pref(c"Layout")==0 { page_gap() } else { page_gap()*2.0 } }
+priv fn paper_height() -> f64 needs { Mac } { (bounds_of(sheets()).h-rim()*2.0)*unit() }
+priv fn depth_of(r:Box) -> f64 needs { Mac } {
+ let d = sheets()
+ ((if yes(d,c"isFlipped") { r.y } else { bounds_of(d).h-r.y-r.h })-rim())*unit()
+}
+priv fn depth() -> f64 needs { Mac } { depth_of(bounds_of(clip()))+TOP }
+// The first line can come down to the header and the last one up to the tray. Paper that fits is centered.
+priv fn resting(d:f64,paper:f64,view_h:f64) -> f64 {
+ let room = view_h-TOP-FOOT
+ ((if paper<=room { (paper-room)/2.0 } else { hold(d,0.0,paper-room) })*2.0).round()/2.0
+}
+priv fn sideways(x:f64,shown:f64,paper:f64) -> f64 { if paper<=shown { (paper-shown)/2.0 } else { hold(x,0.0,paper-shown) } }
+// PDFKit asks this about every scroll, whoever started it. Content insets would have been simpler, but its
+// clip view adds the lower one to the top.
+priv fn rest_at(c:u64,r:Box) -> Box needs { Mac } {
+ let d = msg(c,c"documentView")
+ let size = bounds_of(d)
+ let h = frame_of(c).h
+ if d==0 || r.h<=0.0 || h<=0.0 { return r }
+ let k = h/r.h
+ let flip = yes(d,c"isFlipped")
+ let edge = rim()
+ let above = (if flip { r.y } else { size.h-r.y-r.h })-edge
+ let line = (resting(above*k+TOP,(size.h-edge*2.0)*k,h)-TOP)/k+edge
+ box(sideways(r.x,r.w,size.w),if flip { line } else { size.h-line-r.h },r.w,r.h)
+}
+priv fn move_to(x:f64,d:f64) needs { Mac } {
+ let c = clip()
+ let b = bounds_of(c)
+ let line = (d-TOP)/unit()+rim()
+ let r = rest_at(c,box(x,if yes(sheets(),c"isFlipped") { line } else { bounds_of(sheets()).h-line-b.h },b.w,b.h))
+ let _ = Mac.pair(c,Mac.sel(c"setBoundsOrigin:"),r.x,r.y,0)
+ set(scroller(),c"reflectScrolledClipView:",c)
+}
+priv fn scroll_to(d:f64) needs { Mac } { move_to(bounds_of(clip()).x,d) }
+priv fn bare(scroll:u64) needs { Mac } {
+ if scroll==0 { return }
+ set(scroll,c"setAutomaticallyAdjustsContentInsets:",0)
+ if !is_a(msg(scroll,c"verticalScroller"),c"TernScroller") {
+  set(scroll,c"setVerticalScroller:",fresh(c"TernScroller"))
+  set(scroll,c"setHorizontalScroller:",fresh(c"TernScroller"))
+ }
+ set(scroll,c"setHasHorizontalScroller:",0)
+ set(scroll,c"setHasVerticalScroller:",0)
+ set(scroll,c"setDrawsBackground:",0)
+ // macOS 26 paints a blurred bar with a hard lower edge under the title bar. Tern has a seam of its own there.
+ if yes(scroll,c"respondsToSelector:",Mac.sel(c"setAllowedPocketEdges:")) { set(scroll,c"setAllowedPocketEdges:",0) }
+}
+// Room above the first row and below the last, for a plain scroll view.
+priv fn inset(scroll:u64,top:f64,foot:f64) needs { Mac } {
+ let c = msg(scroll,c"contentView")
+ let _ = Mac.four(scroll,Mac.sel(c"setContentInsets:"),0.0,0.0,0.0,0.0)
+ set(c,c"setAutomaticallyAdjustsContentInsets:",0)
+ let _ = Mac.four(c,Mac.sel(c"setContentInsets:"),top,0.0,foot,0.0)
+}
+priv fn trim() needs { Mac } {
+ let scroll = scroller()
+ if scroll==0 { return }
+ bare(scroll)
+ inset(scroll,0.0,0.0)
+ if get(c"watched")!=clip() {
+  keep(c"watched",clip())
+  set(clip(),c"setPostsBoundsChangedNotifications:",1)
+  listen(clip(),c"NSViewBoundsDidChangeNotification",c"scrolled:")
+ }
+}
+// A page, or a part of one, in the space the paper is laid out in.
+priv fn part_of(p:u64,r:Box) -> Box needs { Mac } { Mac.turn_rect(sheets(),Mac.sel(c"convertRect:fromView:"),Mac.turn_rect(pdf(),Mac.sel(c"convertRect:fromPage:"),r,p),pdf()) }
+priv fn sheet_of(p:u64) -> Box needs { Mac } { part_of(p,Mac.rect(p,Mac.sel(c"boundsForBox:"),1)) }
+// The same rectangle as the window sees it, for anything that has to sit beside it.
+priv fn seat_of(r:Box,p:u64) -> Box needs { Mac } {
+ Mac.turn_rect(root(),Mac.sel(c"convertRect:fromView:"),Mac.turn_rect(pdf(),Mac.sel(c"convertRect:fromPage:"),r,p),pdf())
+}
+// Only the page itself is laid out in the single layouts, so it has to be on screen before it can be measured.
+priv fn turn_to(p:u64) needs { Mac } { if pref(c"Layout")==1 || pref(c"Layout")==2 { set(pdf(),c"goToPage:",p) } }
+// Scroll until a part of a page sits this far down the visible paper.
+priv fn bring(p:u64,r:Box,share:f64) needs { Mac } {
+ turn_to(p)
+ scroll_to(depth_of(part_of(p,r))-(bounds_of(root()).h-TOP-FOOT)*share)
+ keep(c"landed",0)
+ refresh()
+}
+priv fn go(i:u64) needs { Mac } {
+ if i>=pages() { return }
+ let p = page_at(i)
+ turn_to(p)
+ let r = sheet_of(p)
+ let b = bounds_of(clip())
+ move_to(if r.w<=b.w { r.x+(r.w-b.w)/2.0 } else { b.x },depth_of(r))
+ keep(c"landed",p)
+ keep(c"landedAt",scalar(depth()))
+ refresh()
+}
+// The same scroll with a short glide, for the reading keys. The position is final at once.
+priv fn roll(by:f64) needs { Mac } {
+ let from = bounds_of(clip()).y
+ scroll_to(depth()+by)
+ let shift = bounds_of(clip()).y-from
+ keep(c"landed",0)
+ if shift!=0.0 { tween(layer(sheets()),c"transform.translation.y",scalar(shift),scalar(0.0),0.18) }
+ refresh()
+}
+priv fn settled() needs { Mac } { if finding() { paint_hits() } }
+// A jump names its page until the reader scrolls. After that it is whatever sits a third of the way down.
+priv fn here() -> u64 needs { Mac } {
+ if doc()==0 { return 0 }
+ let landed = get(c"landed")
+ let p = landed
+ if landed==0 || (depth()-scalar_of(get(c"landedAt"))).abs()>1.0 {
+  let r = bounds_of(pdf())
+  let y = TOP+(r.h-TOP-FOOT)*0.33
+  p=Mac.at_point(pdf(),Mac.sel(c"pageForPoint:nearest:"),Point{x:r.w/2.0,y:if yes(pdf(),c"isFlipped") { y } else { r.h-y }},1)
+ }
+ if p==0 { return 0 }
+ let i = msg(doc(),c"indexForPage:",p)
+ if i>=pages() { 0 } else { i }
+}
+priv fn page_size(p:u64) -> Point needs { Mac } {
+ let r = Mac.rect(p,Mac.sel(c"boundsForBox:"),1)
+ if msg(p,c"rotation")%180==0 { Point{x:r.w,y:r.h} } else { Point{x:r.h,y:r.w} }
+}
+// Fitting is a pure function of the room and the sheet, so it can be checked without a window.
+priv fn fitted(room_w:f64,room_h:f64,w:f64,h:f64,whole:bool) -> f64 {
+ let side:f64 = if room_w<620.0 { 20.0 } else { 44.0 }
+ let wide = low((room_w-side*2.0)/w,1.7)
+ let tall = (room_h-TOP-FOOT)/h
+ if whole { hold(low(wide,tall),0.1,8.0) } else { hold(wide,0.1,8.0) }
+}
+priv fn apply_fit() needs { Mac } {
+ let mode = count_of(get(c"fit"))
+ if mode==0 || doc()==0 { return }
+ let r = bounds_of(pdf())
+ let s = page_size(page_at(here()))
+ // Side by side, PDFKit gives every page as much room as the widest one needs.
+ let w = if pref(c"Layout")==2 { bounds_of(sheets()).w-12.0 } else { s.x }
+ set_real(pdf(),c"setScaleFactor:",fitted(r.w,r.h,w,s.y,mode==2))
+}
+// Keeps the same words in the same place while the paper around them changes size.
+priv fn hold_place(work:() -> () from { work }) needs { Mac } {
+ let p = page_at(here())
+ let old = sheet_of(p)
+ let b = bounds_of(clip())
+ let down = if old.h>0.0 { (depth()-depth_of(old))/(old.h*unit()) } else { 0.0 }
+ let across = if old.w>0.0 { (b.x+b.w/2.0-old.x)/old.w } else { 0.5 }
+ let was = get(c"landed")
+ work()
+ let r = sheet_of(p)
+ move_to(r.x+across*r.w-bounds_of(clip()).w/2.0,depth_of(r)+down*r.h*unit())
+ if was!=0 { keep(c"landed",was); keep(c"landedAt",scalar(depth())) }
+}
+priv const STOPS:[f64; 17] = [0.25,0.33,0.5,0.67,0.8,0.9,1.0,1.1,1.25,1.5,1.75,2.0,2.5,3.0,4.0,6.0,8.0]
+priv fn stop_from(scale:f64,up:bool) -> f64 {
+ if up { for s in STOPS { if s>scale*1.02 { return s } }; return 8.0 }
+ let best:f64 = 0.25
+ for s in STOPS { if s<scale*0.98 { best=s } }
+ best
+}
+priv fn zoom_to(scale:f64) needs { Mac } {
+ hold_place() { set_real(pdf(),c"setScaleFactor:",scale) }
+ refresh()
+}
+priv fn refresh() needs { Mac } {
+ if doc()==0 || get(c"tray")==0 || raised(c"laying") { return }
+ let n = pages()
+ let i = here()
+ keep(c"shown",number(i))
+ number_seat(get(c"jump"),decimal(i+1))
+ say(get(c"zoom"),join(decimal((real(pdf(),c"scaleFactor")*100.0).round().to_u64()),ns(c"%")))
+ enable(get(c"backCell"),i>0)
+ enable(get(c"nextCell"),i+1<n)
+ rail_follow(i)
+ rail_fill(false)
+ knob_place(false)
+ side_seam()
+}
+priv fn scrolled() needs { Mac } {
+ if doc()==0 || raised(c"laying") { return }
+ set_hidden(c"selection",true)
+ remove(c"markBar")
+ knob_place(true)
+ side_seam()
+ let i = here()
+ if get(c"shown")==0 || count_of(get(c"shown"))!=i { refresh() }
+ if finding() { forget(c"settled:",0); after(0.03,c"settled:",0) }
+}
+priv fn set_hidden(k:std.ffi.CStr,on:bool) needs { Mac } { let v = get(k); if v!=0 && yes(v,c"isHidden")!=on { set(v,c"setHidden:",bit(on)) } }
+// The knob: how far through the document you are. It appears while scrolling and can be dragged.
+@derive(Copy)
+priv struct Track { top:f64, room:f64, knob:f64, at:f64 }
+priv fn track_of(view_h:f64,content:f64,offset:f64) -> Track {
+ let top = TOP
+ let room = view_h-TOP-EDGE
+ let span = content+TOP+FOOT
+ let knob = hold(room*view_h/span,40.0,room)
+ let travel = high(span-view_h,1.0)
+ Track{top:top,room:room,knob:knob,at:top+hold(offset/travel,0.0,1.0)*(room-knob)}
+}
+priv fn knob_place(show:bool) needs { Mac } {
+ let v = get(c"knob")
+ if v==0 { return }
+ let r = bounds_of(root())
+ let content = paper_height()
+ let t = track_of(r.h,content,depth())
+ let needed = content+TOP+FOOT>r.h+1.0
+ set(v,c"setHidden:",bit(!needed))
+ if !needed { return }
+ place(v,box(r.w-15.0,t.at,15.0,t.knob))
+ still()
+ set_box(pinned(v,c"bar"),c"setFrame:",box(5.0,0.0,5.0,t.knob))
+ settle()
+ if show {
+  forget(c"rest:",0)
+  set_real(v,c"setAlphaValue:",1.0)
+  after(0.9,c"rest:",0)
+ }
+}
+priv fn make_knob() needs { Mac } {
+ let v = view(root(),c"TernKnob",box(0.0,0.0,15.0,40.0))
+ keep(c"knob",v)
+ pin(v,c"bar",slab(layer(v),box(5.0,0.0,5.0,40.0),hue(.Faint),2.5))
+ let area = auto(Mac.frame(alloc(c"NSTrackingArea"),Mac.sel(c"initWithRect:options:owner:userInfo:"),box(0.0,0.0,0.0,0.0),577,v,0))
+ set(v,c"addTrackingArea:",area)
+ set_real(v,c"setAlphaValue:",0.0)
+}
+priv fn knob_rest() needs { Mac } {
+ let v = get(c"knob")
+ if v==0 || pinned(v,c"over")!=0 || raised(c"dragging") { return }
+ tween(layer(v),c"opacity",scalar(1.0),scalar(0.0),0.25)
+ set_real(v,c"setAlphaValue:",0.0)
+}
+priv fn knob_drag(e:u64) needs { Mac } {
+ raise(c"dragging",true)
+ let start = spot(e,root()).y
+ let content = paper_height()
+ let from = depth()
+ let h = bounds_of(root()).h
+ let t = track_of(h,content,from)
+ let per = (content+TOP+FOOT-h)/high(t.room-t.knob,1.0)
+ loop {
+  let next = msg(win(),c"nextEventMatchingMask:",68)
+  if next==0 || msg(next,c"type")==2 { break }
+  scroll_to(from+(spot(next,root()).y-start)*per)
+  refresh()
+ }
+ raise(c"dragging",false)
+ after(0.6,c"rest:",0)
+}
+priv fn reflow(live:bool) needs { Mac } {
+ let r = bounds_of(root())
+ home_layout()
+ if doc()==0 || get(c"head")==0 || raised(c"laying") { return }
+ raise(c"laying",true)
+ let open = rail_open()
+ let rail_w:f64 = if open { RAIL } else { 0.0 }
+ let full = msg(win(),c"styleMask")&16384 != 0
+ place(get(c"head"),box(0.0,0.0,r.w,HEAD))
+ head_seam()
+ let x = r.w-EDGE-CELL
+ for k in [c"settingsCell",c"searchCell",c"pagesCell",c"noteCell",c"markerCell"] { place(get(k),box(x,8.0,CELL,CELL)); x-=CELL+2.0 }
+ x+=CELL+2.0
+ let dirty = yes(win(),c"isDocumentEdited")
+ let save = get(c"saveCell")
+ set(save,c"setHidden:",bit(!dirty))
+ if dirty {
+  let roomy = r.w>=700.0
+  let w:f64 = if roomy { 124.0 } else { CELL }
+  set(pinned(save,c"words"),c"setHidden:",bit(!roomy))
+  x-=w+GAP
+  place(save,box(x,8.0,w,CELL))
+ }
+ let left:f64 = if full { EDGE } else { 90.0 }
+ place(get(c"sideCell"),box(left,8.0,CELL,CELL))
+ turn_on(get(c"sideCell"),open)
+ let title = get(c"title")
+ let name = pinned(title,c"name")
+ let wide = width_of(name,14.0,6)
+ let room = x-GAP-left-CELL-4.0
+ let w = low(wide+42.0,room)
+ place(title,box(left+CELL+4.0,8.0,w,CELL))
+ place(pinned(title,c"words"),box(11.0,label_top(CELL/2.0,14.0),w-40.0,label_height(14.0)))
+ dress(title,.Chevron,w-17.0,CELL/2.0)
+ paint(title,false)
+ let paper = box(rail_w,0.0,r.w-rail_w,r.h)
+ let old = frame_of(pdf())
+ if old.w!=paper.w || old.h!=paper.h || old.x!=paper.x {
+  hold_place() { place(pdf(),paper); apply_fit() }
+ }
+ let tray = get(c"tray")
+ let size = bounds_of(tray)
+ let sink:f64 = if r.h<510.0 { 12.0 } else { 20.0 }
+ let was = frame_of(tray).x
+ let tx = (rail_w+(r.w-rail_w-size.w)/2.0).round()
+ place(tray,box(tx,r.h-sink-CARD,size.w,CARD))
+ let rail_was = !yes(get(c"rail"),c"isHidden")
+ place(get(c"rail"),box(0.0,0.0,RAIL,r.h))
+ set(get(c"rail"),c"setHidden:",bit(!open))
+ set_hidden(c"selection",true)
+ if !live && rail_was!=open {
+  if open { tween(layer(get(c"rail")),c"transform.translation.x",scalar(-48.0),scalar(0.0),0.22) }
+  tween(layer(tray),c"transform.translation.x",scalar(was-tx),scalar(0.0),0.22)
+ }
+ find_layout()
+ raise(c"laying",false)
+ refresh()
+ let on = focused()
+ if pinned(on,c"halo")!=0 { ring(on,true) }
+}
+test "fitting keeps a letter page comfortable and a slide whole" {
+ let letter = fitted(948.0,772.0,612.0,792.0,false)
+ assert letter>1.39 && letter<1.42
+ let slide = fitted(948.0,772.0,960.0,540.0,true)
+ assert slide*960.0<=948.0-88.0+0.001 && slide*540.0<=772.0-TOP-FOOT+0.001
+ assert fitted(4000.0,772.0,612.0,792.0,false)==1.7
+}
+test "paper stops at the header and the tray, and short paper is centered" {
+ assert resting(-300.0,5000.0,772.0)==0.0
+ assert resting(9000.0,5000.0,772.0)==5000.0-(772.0-TOP-FOOT)
+ assert resting(120.2,5000.0,772.0)==120.0
+ // A sheet 300 tall in a room of 616 leaves the same space above and below.
+ assert TOP-resting(0.0,300.0,772.0)==TOP+158.0
+ assert sideways(80.0,1000.0,600.0)==-200.0 && sideways(80.0,600.0,1000.0)==80.0 && sideways(900.0,600.0,1000.0)==400.0
+}
+test "zoom walks through round numbers in both directions" {
+ assert stop_from(1.0,true)==1.1 && stop_from(1.0,false)==0.9
+ assert stop_from(1.37,true)==1.5 && stop_from(1.37,false)==1.25
+ assert stop_from(8.0,true)==8.0 && stop_from(0.25,false)==0.25
+}
+test "the knob stays on its track" {
+ let first = track_of(772.0,400000.0,0.0)
+ let last = track_of(772.0,400000.0,400156.0-772.0)
+ assert first.at==TOP && first.knob==40.0
+ assert (last.at+last.knob-(772.0-EDGE)).abs()<0.01
+ assert track_of(772.0,400000.0,900000.0).at==last.at
+}

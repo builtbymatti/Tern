@@ -1,0 +1,262 @@
+namespace tern
+// Tern's own menus. Flat by design: no submenus, so nothing to aim for. Rows are spaced into groups
+// instead of ruled. The menu bar at the top of the screen stays native.
+priv const ROW:f64 = 34.0
+priv const BREAK:f64 = 9.0
+@derive(Copy)
+priv struct Row { icon:Icon, title:u64, key:std.ffi.CStr, tag:u64, gap:bool }
+priv fn row(icon:Icon,title:std.ffi.CStr,tag:u64,key:std.ffi.CStr=c"",gap:bool=false) -> Row needs { Mac } { Row{icon:icon,title:ns(title),key:key,tag:tag,gap:gap} }
+priv fn menu_height(rows:[Row]) -> f64 {
+ let h = PAD*2.0
+ for r in rows { h+=ROW; if r.gap { h+=BREAK } }
+ h
+}
+// Prefer below the anchor, then above, and never outside the window.
+priv fn menu_seat(anchor:Box,w:f64,h:f64,room:Box,right:bool) -> Box {
+ let x = hold(if right { anchor.x+anchor.w-w } else { anchor.x },8.0,high(8.0,room.w-w-8.0))
+ let under = anchor.y+anchor.h+6.0
+ let y = if under+h<=room.h-8.0 { under } else if anchor.y-h-6.0>=8.0 { anchor.y-h-6.0 } else { high(8.0,room.h-h-8.0) }
+ box(x.round(),y.round(),w,h)
+}
+priv fn show_row(v:u64,on:bool) needs { Mac } {
+ if v==0 { return }
+ let was = pinned(v,c"over")!=0
+ if was==on { return }
+ pin(v,c"over",if on { number(1) } else { 0u64 })
+ paint(v,false)
+ lively(v,on)
+}
+priv fn choose_from(rows:[Row],anchor:Box,right:bool=false) -> u64 needs { Mac } {
+ if rows.is_empty() || raised(c"menu") { return 0 }
+ forget(c"tip:",get(c"tipFor"))
+ remove(c"tip")
+ let w:f64 = 190.0
+ for r in rows { w=high(w,52.0+width_of(r.title,14.0)+width_of(ns(r.key),12.0)+30.0) }
+ let room = bounds_of(root())
+ let host = card(root(),menu_seat(anchor,low(w,room.w-16.0),menu_height(rows),room,right))
+ set(host,c"setAccessibilityRole:",ns(c"AXMenu"))
+ raise(c"menu",true)
+ let inner = bounds_of(host).w-PAD*2.0
+ let y = PAD
+ let cells = many()
+ for r in rows {
+  if r.gap { y+=BREAK }
+  let v = tile(host,box(PAD,y,inner,ROW),r.tag,QUIET)
+  set(v,c"setAccessibilityRole:",ns(c"AXMenuItem"))
+  set(v,c"setAccessibilityLabel:",r.title)
+  dress(v,r.icon,20.0,ROW/2.0)
+  pin(v,c"words",words(v,r.title,40.0,ROW/2.0,inner-46.0,14.0))
+  let key = ns(r.key)
+  if length(key)>0 { let k = width_of(key,12.0); let _ = words(v,key,inner-k-10.0,ROW/2.0,k,12.0,.Soft,4,2) }
+  set(v,c"setEnabled:",bit(allowed(r.tag)))
+  paint(v,false)
+  set(cells,c"addObject:",v)
+  y+=ROW
+ }
+ arrive(host,-5.0)
+ let picked = track_menu(host,cells)
+ raise(c"menu",false)
+ set(host,c"removeFromSuperview")
+ set(win(),c"invalidateCursorRectsForView:",root())
+ picked
+}
+priv fn step_row(cells:u64,from:u64,down:bool) -> u64 needs { Mac } {
+ let n = count(cells)
+ let i = from
+ for _ in 0..n {
+  i=if from>=n && i>=n { if down { 0 } else { n-1 } } else if down { (i+1)%n } else { (i+n-1)%n }
+  if yes(item(cells,i),c"isEnabled") { return i }
+ }
+ from
+}
+priv fn track_menu(host:u64,cells:u64) -> u64 needs { Mac } {
+ let n = count(cells)
+ let hot = n
+ let began = Mac.now()
+ let was_active = yes(app(),c"isActive")
+ let moves = yes(win(),c"acceptsMouseMovedEvents")
+ set(win(),c"setAcceptsMouseMovedEvents:",1)
+ let forever = msg(Mac.cls(c"NSDate"),c"distantFuture")
+ let mode = ns(c"NSEventTrackingRunLoopMode")
+ set(msg(Mac.cls(c"NSCursor"),c"arrowCursor"),c"set")
+ let picked:u64 = 0
+ let first = true
+ loop {
+  let e = msg(app(),c"nextEventMatchingMask:untilDate:inMode:dequeue:",std.u64.MAX,forever,mode,1)
+  let kind = msg(e,c"type")
+  let mine = msg(e,c"window")==win()
+  if kind==10 {
+   let code = msg(e,c"keyCode")
+   if code==53 { break }
+   if code==125 || code==126 || code==48 {
+    show_row(if hot<n { item(cells,hot) } else { 0 },false)
+    hot=step_row(cells,hot,code==125 || (code==48 && msg(e,c"modifierFlags")&SHIFT==0))
+    if hot<n { show_row(item(cells,hot),true) }
+   }
+   if (code==36 || code==76 || code==49) && hot<n { picked=msg(item(cells,hot),c"tag"); break }
+   continue
+  }
+  if kind==11 { continue }
+  if kind>=1 && kind<=7 {
+   if !mine { if kind==1 || kind==3 { break }; continue }
+   let over = n
+   for j in 0..n { if within(item(cells,j),e) && yes(item(cells,j),c"isEnabled") { over=j } }
+   if over!=hot {
+    show_row(if hot<n { item(cells,hot) } else { 0 },false)
+    if over<n { show_row(item(cells,over),true) }
+    hot=over
+   }
+   // Pressing, sliding and letting go works as well as clicking twice. A quick click only opens.
+   let release = kind==2 || kind==4
+   if release && over<n && (!first || Mac.now()-began>0.28) { picked=msg(item(cells,over),c"tag"); break }
+   if release { first=false }
+   if kind==1 || kind==3 { first=false; if !within(host,e) { break } }
+   continue
+  }
+  if kind==22 { continue }
+  set(app(),c"sendEvent:",e)
+  if was_active && !yes(app(),c"isActive") { break }
+ }
+ if !moves { set(win(),c"setAcceptsMouseMovedEvents:",0) }
+ picked
+}
+priv fn page_rows() -> Vec<Row> needs { Mac } {
+ [
+  row(.Rotate,c"Rotate right",12,c"⌘R"), row(.Rotateleft,c"Rotate left",17,c"⇧⌘R"),
+  row(.Up,c"Move earlier",18,c"",true), row(.Down,c"Move later",19),
+  row(.Copy,c"Duplicate page",20,c"",true), row(.Extract,c"Extract page…",21), row(.Trash,c"Delete page",22),
+ ]
+}
+priv fn text_rows() -> Vec<Row> needs { Mac } {
+ [
+  row(.Copy,c"Copy",33,c"⌘C"),
+  row(.Marker,c"Highlight",9,c"⇧⌘H",true), row(.Underline,c"Underline",10,c"⇧⌘U"), row(.Strike,c"Strike through",23), row(.Note,c"Add a note",11,c"⇧⌘N"),
+  row(.Search,c"Find this",41,c"⌘E",true),
+ ]
+}
+priv fn paper_rows() -> Vec<Row> needs { Mac } {
+ let rows:Vec<Row> = []
+ if get(c"annotation")!=0 { rows.push(row(.Erase,c"Erase this mark",34)) }
+ rows.push(row(.Note,c"Add a note here",11,c"⇧⌘N"))
+ rows.push(row(.Rotate,c"Rotate page",12,c"⌘R",true))
+ rows.push(row(.Copy,c"Duplicate page",20))
+ rows.push(row(.Trash,c"Delete page",22))
+ rows.push(row(.Search,c"Find",31,c"⌘F",true))
+ rows.push(row(.Save,c"Save a copy…",15,c"⌘S"))
+ rows
+}
+// The same menu wherever there is something to type in.
+priv fn writing_rows() -> Vec<Row> needs { Mac } {
+ [row(.Cut,c"Cut",90,c"⌘X"), row(.Copy,c"Copy",91,c"⌘C"), row(.Paste,c"Paste",92,c"⌘V"), row(.All,c"Select all",93,c"⌘A",true)]
+}
+priv fn desk_rows(v:u64) -> Vec<Row> needs { Mac } {
+ let tag = msg(v,c"tag")
+ if tag<RECENT { return [row(.Open,c"Open",tag)] }
+ [row(.Open,c"Open",tag), row(.Locate,c"Show in Finder",45), row(.Close,c"Take off the desk",46,c"",true)]
+}
+priv fn file_rows() -> Vec<Row> needs { Mac } {
+ let rows:Vec<Row> = [row(.Open,c"Open…",1,c"⌘O")]
+ let list = recents()
+ let here = msg(msg(win(),c"representedURL"),c"path")
+ let first = true
+ for i in 0..count(list) {
+  if i>=5 { break }
+  let path = item(list,i)
+  if yes(path,c"isEqualToString:",here) { continue }
+  rows.push(Row{icon:.None,title:msg(msg(path,c"lastPathComponent"),c"stringByDeletingPathExtension"),key:c"",tag:RECENT+i,gap:first})
+  first=false
+ }
+ rows.push(row(.Save,c"Save a copy…",15,c"⌘S",true))
+ rows.push(row(.Locate,c"Show in Finder",26))
+ rows.push(row(.Print,c"Print…",27,c"⌘P"))
+ rows.push(row(.Close,c"Close",28,c"⌘W",true))
+ rows
+}
+// The menu bar.
+priv fn bar(title:std.ffi.CStr) -> u64 needs { Mac } { auto(msg(alloc(c"NSMenu"),c"initWithTitle:",ns(title))) }
+priv fn entry(m:u64,title:std.ffi.CStr,tag:u64,key:std.ffi.CStr=c"",flags:u64=0) -> u64 needs { Mac } {
+ let i = msg(m,c"addItemWithTitle:action:keyEquivalent:",ns(title),Mac.sel(c"action:"),ns(key))
+ set(i,c"setTarget:",ctl())
+ set(i,c"setTag:",tag)
+ if flags!=0 { set(i,c"setKeyEquivalentModifierMask:",flags) }
+ i
+}
+priv fn rest(m:u64) needs { Mac } { set(m,c"addItem:",msg(Mac.cls(c"NSMenuItem"),c"separatorItem")) }
+priv fn column(m:u64,title:std.ffi.CStr) -> u64 needs { Mac } {
+ let n = bar(title)
+ set(msg(m,c"addItemWithTitle:action:keyEquivalent:",ns(title),0,ns(c"")),c"setSubmenu:",n)
+ n
+}
+priv fn system(m:u64,title:std.ffi.CStr,s:std.ffi.CStr,key:std.ffi.CStr) needs { Mac } { set(m,c"addItemWithTitle:action:keyEquivalent:",ns(title),Mac.sel(s),ns(key)) }
+priv fn menu_bar() needs { Mac } {
+ let shift:u64 = 1179648
+ let top = bar(c"")
+ let a = column(top,c"Tern")
+ let _ = entry(a,c"About Tern",42)
+ rest(a)
+ let _ = entry(a,c"Settings…",16,c",")
+ rest(a)
+ system(a,c"Hide Tern",c"hide:",c"h")
+ system(a,c"Quit Tern",c"terminate:",c"q")
+ let f = column(top,c"File")
+ let _ = entry(f,c"Open…",1,c"o")
+ let _ = entry(f,c"Open Sample Document",2)
+ let _ = entry(f,c"Show in Finder",26)
+ rest(f)
+ let _ = entry(f,c"Save a Copy…",15,c"s")
+ let _ = entry(f,c"Print…",27,c"p")
+ let _ = entry(f,c"Close",28,c"w")
+ let e = column(top,c"Edit")
+ let _ = entry(e,c"Undo",29,c"z")
+ let _ = entry(e,c"Redo",30,c"z",shift)
+ rest(e)
+ system(e,c"Cut",c"cut:",c"x")
+ system(e,c"Copy",c"copy:",c"c")
+ system(e,c"Paste",c"paste:",c"v")
+ system(e,c"Select All",c"selectAll:",c"a")
+ rest(e)
+ let _ = entry(e,c"Find…",31,c"f")
+ let _ = entry(e,c"Find Next",14,c"g")
+ let _ = entry(e,c"Find Previous",32,c"g",shift)
+ let _ = entry(e,c"Use Selection for Find",41,c"e")
+ let v = column(top,c"View")
+ let _ = entry(v,c"Zoom In",7,c"=")
+ let _ = entry(v,c"Zoom Out",6,c"-")
+ let _ = entry(v,c"Fit Width",8,c"0")
+ let _ = entry(v,c"Fit Page",43,c"9")
+ let _ = entry(v,c"Actual Size",24,c"1")
+ rest(v)
+ let _ = entry(v,c"Pages",3,c"2",1572864)
+ let _ = entry(v,c"Previous Page",4,c"[")
+ let _ = entry(v,c"Next Page",5,c"]")
+ let _ = entry(v,c"Go to Page…",25,c"l")
+ let m = column(top,c"Markup")
+ let _ = entry(m,c"Highlight",9,c"h",shift)
+ let _ = entry(m,c"Underline",10,c"u",shift)
+ let _ = entry(m,c"Strike Through",23)
+ let _ = entry(m,c"Add Note",11,c"n",shift)
+ let p = column(top,c"Page")
+ let _ = entry(p,c"Rotate Right",12,c"r")
+ let _ = entry(p,c"Rotate Left",17,c"r",shift)
+ rest(p)
+ let _ = entry(p,c"Move Page Earlier",18)
+ let _ = entry(p,c"Move Page Later",19)
+ let _ = entry(p,c"Duplicate Page",20)
+ let _ = entry(p,c"Extract Page…",21)
+ rest(p)
+ let _ = entry(p,c"Delete Page",22)
+ let w = column(top,c"Window")
+ system(w,c"Minimize",c"performMiniaturize:",c"m")
+ system(w,c"Zoom",c"performZoom:",c"")
+ set(app(),c"setWindowsMenu:",w)
+ set(app(),c"setMainMenu:",top)
+}
+test "menus open below, flip above, and stay inside a small window" {
+ let room = box(0.0,0.0,540.0,400.0)
+ let under = menu_seat(box(100.0,8.0,36.0,36.0),200.0,300.0,room,false)
+ assert under.y==50.0 && under.x==100.0
+ let above = menu_seat(box(480.0,340.0,36.0,36.0),200.0,300.0,room,true)
+ assert above.y==34.0 && above.x+above.w<=532.0
+ let tall = menu_seat(box(10.0,200.0,36.0,36.0),200.0,380.0,room,false)
+ assert tall.y>=8.0 && tall.y+tall.h<=392.0
+}
