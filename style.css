@@ -226,20 +226,24 @@ figcaption{gap:6px;margin:34px 0 14px}
 #bench pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
 #bench dd{white-space:nowrap;padding-left:10px}
 .comparison{margin-top:clamp(64px,9vw,140px);padding-top:clamp(48px,6vw,88px);border-top:1px solid var(--line);display:grid;grid-template-columns:42% 52%;gap:6%;align-items:center}
-.comparison h2{font-size:clamp(42px,4.9vw,80px);margin-bottom:24px;line-height:1.04}
-.comparison p{max-width:29em}
+.comparison h2{font-size:clamp(44px,6vw,96px);margin-bottom:20px;line-height:1.04}
+.comparison p{max-width:26em}
 .comparison button{margin-top:18px}
-.metric{display:flex;align-items:baseline;justify-content:space-between;font-size:clamp(19px,1.65vw,27px);gap:10px}
-.metric strong{font-weight:550;font-variant-numeric:tabular-nums}
-.track{height:16px;border-radius:20px;background:#88889a21;margin:12px 0 30px}
+.plot{display:grid;gap:30px;font-variant-numeric:tabular-nums}
+.plot h3{font:560 clamp(18px,1.45vw,24px)/1.2 'Tern Text',sans-serif;letter-spacing:0;margin:0 0 12px}
+.metric{display:grid;grid-template-columns:8em 1fr 5.2em;align-items:center;gap:12px;font-size:clamp(14px,1.15vw,18px)}
+.metric+.metric{margin-top:8px;color:var(--body)}
+.metric strong{text-align:right;font-weight:550}
+.track{height:11px;border-radius:20px;background:#88889a21}
 .track div{height:100%;border-radius:inherit;background:#6256bf}
 .reference div{background:#858590}
-.plot p{font-size:15px;max-width:none;line-height:1.5}
+.comparison .conditions{font-size:15px;line-height:1.5;margin-top:16px}
 #opening p a{display:inline;text-decoration:underline;text-underline-offset:.2em}
 #opening dd{white-space:nowrap;padding-left:8px}
+#opening pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
 @media(max-width:760px){
 .comparison{grid-template-columns:1fr;gap:36px}
-.comparison h2{font-size:clamp(36px,9.5vw,58px)}
-.plot p{font-size:14px}
-.track{height:13px;margin:9px 0 22px}
+.comparison h2{font-size:clamp(42px,10vw,64px)}
+.metric{grid-template-columns:7.9em 1fr 4.7em;gap:7px}
+.comparison .conditions{font-size:14px}
 }

@@ -89,17 +89,22 @@
 </div>
 <section class="wrap comparison" id="comparison" aria-labelledby="compare-title">
 <div>
-<h2 id="compare-title">Opening a<br> 400-page PDF.</h2>
-<p>In this test, Tern took 47% less time than Adobe Acrobat to show a titled window with first-page text.</p>
+<h2 id="compare-title">2.34 MB.</h2>
+<p>That’s the entire Tern app, including the sample PDF. Adobe Acrobat’s app bundle was about 762 times as large on our Mac.</p>
+<p style="margin-top:16px">With the same 400-page PDF open, Tern used 79% less memory. It took 47% less time to show a titled window with first-page text.</p>
+<p class="conditions">M1 Pro · 16 GB · macOS 26.0<br>Different window sizes and zoom settings.</p>
 <button class="textlink" data-open="opening">How we measured <i>out</i></button>
 </div>
 <div class="plot">
-<div class="metric"><span>Tern</span><strong>390 ms</strong></div>
-<div class="track"><div style="width:52.68%"></div></div>
-<div class="metric"><span>Adobe Acrobat</span><strong>741 ms</strong></div>
-<div class="track reference"><div></div></div>
-<p>Median of 30 launches per app on an M1 Pro.</p>
-<p>Warm caches, different window sizes and zoom settings.</p>
+<div><h3>App size</h3>
+<div class="metric"><span>Tern</span><div class="track" aria-hidden="true"><div style="width:0.1313%"></div></div><strong>2.34 MB</strong></div>
+<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>1.78 GB</strong></div></div>
+<div><h3>Memory with the PDF open</h3>
+<div class="metric"><span>Tern</span><div class="track" aria-hidden="true"><div style="width:20.6777%"></div></div><strong>200 MiB</strong></div>
+<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>968 MiB</strong></div></div>
+<div><h3>Time to first-page text</h3>
+<div class="metric"><span>Tern</span><div class="track" aria-hidden="true"><div style="width:52.6800%"></div></div><strong>390 ms</strong></div>
+<div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>741 ms</strong></div></div>
 </div>
 </section>
 <div class="wrap specs">
@@ -129,14 +134,23 @@
 <button class="textlink" data-open="bench">Search benchmark <i>out</i></button>
 </dialog>
 <dialog id="opening" aria-labelledby="open-title">
-<h2 id="open-title">From launch to page text</h2>
+<h2 id="open-title">Tern and Adobe Acrobat</h2>
+<p>We tested Tern 0.4.0 and Adobe Acrobat 26.003.22210 on the same M1 Pro MacBook Pro. Each chart has its own scale. Shorter bars mean less storage, memory or time.</p>
+<h3>Installed app size</h3>
+<p>We added up the regular files inside each .app bundle, excluding symbolic links. Tern contained 2,337,399 bytes and Acrobat contained 1,780,725,277 bytes. These decimal sizes exclude separate services, system frameworks, caches and installers. Acrobat includes additional features.</p>
+<h3>Memory with the PDF open</h3>
+<p>After page text appeared, we sampled the macOS physical footprint once a second from 10 through 14 seconds. We summed each new process and its descendants. Separately managed services, including XPC helpers, and the existing Acrobat session are excluded.</p>
+<p>After one warmup per app, we alternated launch order for six pairs. We took the median of each launch’s five readings, then the median across launches. Tern’s launch medians ranged from 198.6 to 205.0 MiB and Acrobat’s from 959.4 to 978.9 MiB. These are short idle readings, not peak usage.</p>
+<p><a href="benchmark/memory.csv" download>Memory readings</a> · <a href="benchmark/memory.swift" download>Memory sampler</a></p>
+<h3>From launch to page text</h3>
 <p>We opened the same 400-page PDF in Tern 0.4.0 and Adobe Acrobat 26.003.22210. A separate program timed each launch from the macOS open request until it captured a window with the file’s name and at least ten bands of text in the first page’s body.</p>
 <dl><dt>Median · Tern</dt><dd>390 ms</dd><dt>Median · Acrobat</dt><dd>741 ms</dd><dt>95th percentile · Tern</dt><dd>416 ms</dd><dt>95th percentile · Acrobat</dt><dd>862 ms</dd></dl>
 <p>Tern ranged from 351 to 424 ms and Acrobat from 693 to 1036 ms. We alternated launch order for 30 pairs after one warmup each. Each launch used a new background instance on a plugged-in M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0. An existing Acrobat process stayed open.</p>
 <p>Tern opened two pages side by side at 48% in a 1,019 × 757 point window. Acrobat showed a single page in a larger window at a different zoom. The timer includes waiting for the filename in the window title, polling and capturing the window. A larger window can take longer to capture. This measures one opening task with warm caches. It doesn’t measure input readiness, search or rendering all 400 pages.</p>
 <p><a href="benchmark/open.csv" download>Raw timings</a> · <a href="benchmark/manual-400.pdf" download="tern-benchmark-manual-400.pdf">Test PDF</a> · <a href="benchmark/open.swift" download>External timer</a></p>
 <details><summary>Repeat the test</summary>
-<p>Save the PDF as tern-benchmark-manual-400.pdf. The observer closes each test instance after the capture. Leave those windows untouched. It needs screen recording access and the same layouts on a 2× display. Check both warmup captures for readable text. The sampling regions depend on the layout. Use the commands at the top of the timer file, with paths to both installed apps and the PDF. Run 0 is excluded. Compare the median times and the 29th sorted values.</p></details>
+<p>Save the PDF as tern-benchmark-manual-400.pdf. The observer closes each test instance after the capture. Leave those windows untouched. It needs screen recording access and the same layouts on a 2× display. Check both warmup captures for readable text. The sampling regions depend on the layout. Run the commands at the top of each downloaded Swift file with paths to both apps and the PDF. Exclude run 0. For launch times, compare the median and the 29th sorted value per app. To check bundle sizes, replace the example path and run this command for each app.</p>
+<pre><code>find "/path/to/Tern.app" -type f -exec stat -f %z {} + | awk '{sum += $1} END {print sum}'</code></pre><p>One MB is 1,000,000 bytes. One MiB is 1,048,576 bytes.</p></details>
 </dialog>
 <dialog id="bench" aria-labelledby="targets">
 <h2 id="targets">Searching 400 pages</h2>
