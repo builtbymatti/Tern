@@ -45,9 +45,9 @@ document.addEventListener('keydown',event => {
 $('header').addEventListener('focusout',e => { if (!$('header').contains(e.relatedTarget)) menu(false); });
 
 const captions = [
-  'Jump between pages or search the whole document as you type.',
-  'Select text to highlight it or add a note.',
-  'Drag a thumbnail to move a page. Save a copy to keep the original intact.'
+  'Search as you type.',
+  'Highlight text or add a note.',
+  'Drag pages into place.'
 ];
 const scenes = $$('.scenes button');
 function slide() {
