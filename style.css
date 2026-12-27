@@ -221,3 +221,7 @@ figcaption{gap:6px;margin:34px 0 14px}
 @media(max-width:375px){.scenes button{font-size:12px;padding:10px 8px}.scenes button s{display:none}}
 @media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}*,:before,:after{transition:none!important;animation:none!important}}
 #sky.painted,#sheets.painted{background:none}
+.copy .method{font-size:15px;line-height:1.5}
+#bench a{display:inline;text-decoration:underline;text-underline-offset:.2em}
+#bench pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+#bench dd{white-space:nowrap;padding-left:10px}

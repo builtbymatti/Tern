@@ -80,10 +80,11 @@
 <section class="performance" id="performance">
 <div class="wrap story">
 <div class="copy">
-<h2>Written <br>in Blood.</h2>
-<p>We’d like Tern to be the fastest <span>open-source</span> PDF reader on the Mac. So we’ve given a frankly unreasonable amount of thought to the gap between a double-click and page one.</p>
+<h2>400 pages.<br> 398 ms.</h2>
+<p>Tern found all 3,004 matches for “concrete” in a 400-page test PDF in under half a second on every run. The median time to the first match was 47 ms.</p>
+<p class="method">398 ms was the median for a full search over 30 runs on an M1 Pro, with the PDF already open.</p>
 <p>Tern is written in <a href="https://blood-lang.org/" target="_blank" rel="noopener">Blood<i>out</i></a>, a compiled language without a garbage collector. The download is under 2 MB, including the sample journal.</p>
-<button class="textlink" data-open="bench">See our performance targets <i>out</i></button>
+<button class="textlink" data-open="bench">See the search benchmark <i>out</i></button>
 </div>
 <div class="sculpture"><canvas id="sheets" aria-hidden="true"></canvas></div>
 </div>
@@ -97,7 +98,7 @@
 <details id="release"><summary>How do I install Tern?</summary><p><a href="https://github.com/builtbymatti/Tern/releases/latest/download/Tern-macOS-arm64.zip">Download Tern for Mac</a>, unzip it and drag Tern to Applications. Tern is signed and notarized. It requires an Apple silicon Mac running macOS 15 or later and has been tested on macOS 26. <a href="https://github.com/builtbymatti/Tern/releases/latest">Release notes and checksum</a></p></details>
 <details><summary>Is Tern free?</summary><p>Yes. Tern is open source under the MIT license. <a href="https://github.com/builtbymatti/Tern">Browse the code on GitHub</a>.</p></details>
 <details><summary>What can I do with a PDF?</summary><p>Search the text, highlight a passage or leave a note. You can also move, rotate and extract pages. Tern saves a separate copy. Check it before sharing, since exported PDFs can lose signatures or encryption.</p></details>
-<details><summary>How fast is it?</summary><p>Our first target is a readable, interactive page in under 150 milliseconds on a warm launch. We’re still testing against that goal. <button data-open="bench">Read the measurement plan</button></p></details>
+<details><summary>How fast is it?</summary><p>In our 400-page search test, Tern selected the first match in 47 ms and counted all 3,004 in 398 ms. Both are medians on an M1 Pro. Scans without a text layer aren’t searchable. <button data-open="bench">See the test and raw data</button></p></details>
 <details><summary>Does Tern need an account?</summary><p>No. Reading, search and editing all work offline, using the PDF tools built into macOS.</p></details>
 <details><summary>Why another PDF reader?</summary><p>We thought opening a PDF ought to be a small affair. We’ve since made rather a large project of it.</p></details>
 </div></section>
@@ -111,14 +112,27 @@
 <h3>A small matter of buttons</h3>
 <p>When you press a button, it shrinks a little. The clickable area stays put. You’ve already aimed once. That ought to do.</p>
 <p>With Reduce Motion turned on in macOS, the button simply changes color.</p>
-<button class="textlink" data-open="bench">Performance targets <i>out</i></button>
+<button class="textlink" data-open="bench">Search benchmark <i>out</i></button>
 </dialog>
 <dialog id="bench" aria-labelledby="targets">
-<h2 id="targets">How fast is bloody fast?</h2>
-<p>These are our targets for Apple silicon Macs. We’ll publish measured results alongside the files and methods we used.</p>
-<dl><dt>Warm launch</dt><dd>&lt;100 ms</dd><dt>First readable page</dt><dd>&lt;150 ms</dd><dt>Scrolling on ProMotion</dt><dd>120 Hz</dd><dt>Empty window memory</dt><dd>&lt;30 MiB</dd></dl>
-<p>For launch, the app starts from a closed state with warm system caches. We time until the window accepts input. For opening a PDF, we wait until the first page is legible and responds to a scroll.</p>
-<p>We also track dropped frames, peak memory and the longest stalls. A fast average can hide a slow page.</p>
+<h2 id="targets">Searching 400 pages</h2>
+<p>We searched for “concrete” in a generated, text-heavy manual. All 30 runs found the first match on page 1 and counted 3,004 matches, confirmed independently with PDF.js.</p>
+<dl><dt>First match · median</dt><dd>47 ms</dd><dt>First match · 95th percentile</dt><dd>64 ms</dd><dt>All matches · median</dt><dd>398 ms</dd><dt>All matches · 95th percentile</dt><dd>417 ms</dd></dl>
+<p>First matches ranged from 36 to 105 ms. Full searches took 377 to 430 ms. Results vary with the text, PDF and Mac.</p>
+<p>We used an instrumented release build of Tern 0.4.0 on a plugged-in M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0. Each run started a fresh process with warm file caches. Run 0 was the warmup.</p>
+<p>Half a second after opening the file, the probe started Find with the full query. It timed selection of the first match and completion of the count, including text indexing. App launch, file opening, typing and screen presentation are excluded.</p>
+<p><a href="benchmark/manual-400.pdf" download>Test PDF</a> · <a href="benchmark/search.csv" download>Raw timings</a> · <a href="benchmark/search.patch" download>Benchmark patch</a></p>
+<details><summary>Reproduce the test</summary>
+<p>Download the PDF and patch to the root of a clean <a href="https://github.com/builtbymatti/Tern/tree/v0.4.0">v0.4.0 checkout</a>. With Xcode and Blood 0.0.24 on an Apple silicon Mac, run the following in a graphical session.</p>
+<pre><code>git apply -p0 search.patch
+cd native/tern
+./build.sh
+for i in {0..30}
+do
+  Tern.app/Contents/MacOS/Tern -NSTreatUnknownArgumentsAsOpen NO --probe "$PWD/../../manual-400.pdf"
+done</code></pre>
+<p>Exclude the first run. Sort each timing column separately. Average values 15 and 16 for the median and take value 29 for the 95th percentile.</p>
+</details>
 </dialog>
 
 </body></html>

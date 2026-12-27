@@ -1,0 +1,117 @@
+--- native/tern/src/main.blood
++++ native/tern/src/main.blood
+@@ -417,7 +417,7 @@
+  let boss = msg(classes(),c"new")
+  let early = head_start(boss)
+  // While it checks itself the app cannot become active, so it never takes the keyboard from anyone.
+- set(app(),c"setActivationPolicy:",if checking { 2 } else { 0 })
++ set(app(),c"setActivationPolicy:",2)
+  set(app(),c"setDelegate:",boss)
+  if checking { keep(c"drawer",fresh(c"NSMutableDictionary")) }
+  // A search field is no login form. Left alone, macOS starts its password service for it.
+@@ -443,7 +443,6 @@
+  let _ = Mac.pair(w,Mac.sel(c"setContentMinSize:"),540.0,400.0,0)
+  set(w,c"registerForDraggedTypes:",one(ns(c"public.file-url")))
+  set(w,c"center")
+- if !checking { set(w,c"setFrameAutosaveName:",ns(c"TernWorkspace")) }
+  set(w,c"setDelegate:",ctl())
+  set(early,c"waitUntilAllOperationsAreFinished")
+  restyle()
+@@ -459,10 +458,12 @@
+   set(app(),c"finishLaunching")
+   if checking || same(flag,c"--sample") { run(2,0) }
+   if doc()==0 { make_home() }
+-  if checking { set(win(),c"orderBack:",0) } else { set(win(),c"makeKeyAndOrderFront:",0); set(app(),c"activateIgnoringOtherApps:",1) }
++  let _ = Mac.pair(win(),Mac.sel(c"setContentSize:"),1120.0,772.0,0)
++ set(win(),c"setLevel:",0xffffffff80000018); set(win(),c"setCollectionBehavior:",1); set(win(),c"orderFrontRegardless")
+   set(win(),c"displayIfNeeded")
+   if same(flag,c"--bench") { Mac.print(scalar((Mac.now()-start)*1000.0)); Mac.stop(0) }
+   menu_bar()
++  special(msg(msg(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"arguments"))
+   set(pool,c"drain")
+   if checking { verify() }
+   if doc()==0 { home_settle(); flyover() }
+--- /dev/null
++++ native/tern/src/probe.blood
+@@ -0,0 +1,40 @@
++namespace tern
++
++priv fn tellms(name:std.ffi.CStr,ms:f64) needs { Mac } {
++ let n = Mac.real(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithDouble:"),ms)
++ Mac.print(join(ns(name),msg(n,c"stringValue")))
++}
++priv fn slice(seconds:f64) needs { Mac } {
++ let until = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),seconds)
++ let _ = msg(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runMode:beforeDate:",ns(c"kCFRunLoopDefaultMode"),until)
++}
++priv fn spin(seconds:f64) needs { Mac } {
++ let until = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),seconds)
++ set(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runUntilDate:",until)
++}
++priv fn special(args:u64) needs { Mac } {
++ let n = msg(args,c"count")
++ if n<3 { return }
++ let how = msg(args,c"objectAtIndex:",n-2)
++ let path = msg(args,c"objectAtIndex:",n-1)
++ if msg(how,c"isEqualToString:",ns(c"--probe"))!=0 { probe(path); Mac.stop(0) }
++ if msg(how,c"isEqualToString:",ns(c"--hold"))!=0 { let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path)) }
++}
++priv fn probe(path:u64) needs { Mac } {
++ let t0 = Mac.now()
++ let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
++ set(win(),c"displayIfNeeded")
++ tellms(c"open_ms=",(Mac.now()-t0)*1000.0)
++ spin(0.5)
++ let t2 = Mac.now()
++ find_open(ns(c"concrete"))
++ while get(c"hit")==0 && Mac.now()-t2<30.0 { slice(0.001) }
++ tellms(c"first_match_ms=",(Mac.now()-t2)*1000.0)
++ tellms(c"first_match_page=",(peek_hit(count_of(get(c"hit")),0)+1).to_f64())
++ while !(all_read() && !yes(msg(get(c"tally"),c"stringValue"),c"hasSuffix:",ns(c"+"))) && Mac.now()-t2<30.0 { slice(0.001) }
++ tellms(c"all_matches_ms=",(Mac.now()-t2)*1000.0)
++
++ tellms(c"matches=",hits_count().to_f64())
++ tellms(c"pages=",pages().to_f64())
++ tellms(c"complete=",bit(all_read()).to_f64())
++}
+--- native/tern/Info.plist
++++ native/tern/Info.plist
+@@ -1,16 +1,24 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+-<plist version="1.0"><dict>
+-<key>CFBundleName</key><string>Tern</string>
+-<key>CFBundleDisplayName</key><string>Tern</string>
+-<key>CFBundleExecutable</key><string>Tern</string>
+-<key>CFBundleIconFile</key><string>TernBird.icns</string>
+-<key>CFBundleIdentifier</key><string>org.ternpdf.Tern</string>
+-<key>CFBundleVersion</key><string>4</string>
+-<key>CFBundleShortVersionString</key><string>0.4.0</string>
+-<key>CFBundlePackageType</key><string>APPL</string>
+-<key>NSHighResolutionCapable</key><true/>
+-<key>CFBundleDocumentTypes</key><array><dict>
+-<key>CFBundleTypeName</key><string>PDF</string><key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+-<key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string></dict></array>
+-</dict></plist>
++<plist version="1.0">
++<dict>
++	<key>CFBundleDisplayName</key>
++	<string>Tern</string>
++	<key>CFBundleExecutable</key>
++	<string>Tern</string>
++	<key>CFBundleIconFile</key>
++	<string>TernBird.icns</string>
++	<key>CFBundleIdentifier</key>
++	<string>org.ternpdf.Tern.searchbench04</string>
++	<key>CFBundleName</key>
++	<string>Tern</string>
++	<key>CFBundlePackageType</key>
++	<string>APPL</string>
++	<key>CFBundleShortVersionString</key>
++	<string>0.4.0</string>
++	<key>CFBundleVersion</key>
++	<string>4</string>
++	<key>NSHighResolutionCapable</key>
++	<true/>
++</dict>
++</plist>
