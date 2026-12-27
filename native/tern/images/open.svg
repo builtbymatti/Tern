@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="152" viewBox="0 0 800 152" role="img" aria-labelledby="title">
+<title id="title">Median launch to a window with page text. Tern 390 ms. Adobe Acrobat 741 ms.</title>
+<style>text{font:500 27px -apple-system,BlinkMacSystemFont,Arial,sans-serif;fill:#20212a}.tern{fill:#6256bf}.acrobat{fill:#858590}.base{fill:#88889a;opacity:.14}@media(prefers-color-scheme:dark){text{fill:#f4f3fa}.tern{fill:#b5abff}.acrobat{fill:#999ba9}}</style>
+<text x="0" y="29">Tern</text><text x="800" y="29" text-anchor="end">390 ms</text>
+<rect class="base" y="42" width="800" height="15" rx="7.5"/><rect class="tern" y="42" width="421.43" height="15" rx="7.5"/>
+<text x="0" y="109">Adobe Acrobat</text><text x="800" y="109" text-anchor="end">741 ms</text>
+<rect class="acrobat" y="124" width="800" height="15" rx="7.5"/>
+</svg>

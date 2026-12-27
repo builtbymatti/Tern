@@ -13,6 +13,14 @@
 
 **Get started** by unzipping the download and dragging Tern to Applications. Press **⌘O** to open a PDF or drop one onto the window. Switch between a single page and a two-page spread in Settings.
 
+## Opening a 400-page PDF
+
+In this test, Tern took **47% less time** than Adobe Acrobat to show a titled window with first-page text.
+
+[![Median launch to page text on an M1 Pro. Tern 390 ms, Adobe Acrobat 741 ms.](native/tern/images/open.svg)](https://builtbymatti.github.io/Tern/#comparison)
+
+Median of 30 launches per app on an M1 Pro with warm caches. Tern 0.4.0 and Acrobat 26.003.22210 used different window sizes and zoom settings. [Method and test PDF](https://builtbymatti.github.io/Tern/#comparison) · [Raw timings](https://builtbymatti.github.io/Tern/benchmark/open.csv)
+
 ## Find a passage and leave a note
 
 <img src="native/tern/images/search.webp" width="49%" alt="Searching for light, with the first of four matches selected"> <img src="native/tern/images/notes.webp" width="49%" alt="A yellow highlight and a margin note comparing two pages">
