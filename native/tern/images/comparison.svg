@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="364" viewBox="0 0 800 364" role="img" aria-labelledby="title">
+<title id="title">App size, memory and opening time on an M1 Pro</title>
+<style>
+text{font-size:22px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;fill:#20212a}
+.heading{font-size:24px;font-weight:650}
+.tern{fill:#6256bf}.acrobat{fill:#858590}.base{fill:#88889a;opacity:.14}
+@media(prefers-color-scheme:dark){text{fill:#f4f3fa}.tern{fill:#b5abff}.acrobat{fill:#999ba9}}
+</style>
+<g transform="translate(0 0)">
+<text class="heading" x="0" y="24">App size</text>
+<text y="61">Tern</text><text x="798" y="61" text-anchor="end">2.34 MB</text>
+<rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
+<rect class="tern" x="182" y="46" width="0.6392" height="13" rx="6.5"/>
+<text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">1.78 GB</text>
+<rect class="acrobat" x="182" y="79" width="487" height="13" rx="6.5"/>
+</g>
+<g transform="translate(0 125)">
+<text class="heading" x="0" y="24">Memory with the PDF open</text>
+<text y="61">Tern</text><text x="798" y="61" text-anchor="end">200 MiB</text>
+<rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
+<rect class="tern" x="182" y="46" width="100.7005" height="13" rx="6.5"/>
+<text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">968 MiB</text>
+<rect class="acrobat" x="182" y="79" width="487" height="13" rx="6.5"/>
+</g>
+<g transform="translate(0 250)">
+<text class="heading" x="0" y="24">Time to first-page text</text>
+<text y="61">Tern</text><text x="798" y="61" text-anchor="end">390 ms</text>
+<rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
+<rect class="tern" x="182" y="46" width="256.5516" height="13" rx="6.5"/>
+<text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">741 ms</text>
+<rect class="acrobat" x="182" y="79" width="487" height="13" rx="6.5"/>
+</g>
+</svg>

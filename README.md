@@ -13,13 +13,15 @@
 
 **Get started** by unzipping the download and dragging Tern to Applications. Press **⌘O** to open a PDF or drop one onto the window. Switch between a single page and a two-page spread in Settings.
 
-## Opening a 400-page PDF
+## Tern and Adobe Acrobat
 
-In this test, Tern took **47% less time** than Adobe Acrobat to show a titled window with first-page text.
+Tern’s app bundle is **0.13% the size of Acrobat’s**. With the same 400-page PDF open, Tern used **79% less memory** in our test.
 
-[![Median launch to page text on an M1 Pro. Tern 390 ms, Adobe Acrobat 741 ms.](native/tern/images/open.svg)](https://builtbymatti.github.io/Tern/#comparison)
+[![Tern and Adobe Acrobat on an M1 Pro. App size 2.34 MB versus 1.78 GB, memory 200 versus 968 MiB, time to first-page text 390 versus 741 ms.](native/tern/images/comparison.svg)](https://builtbymatti.github.io/Tern/#comparison)
 
-Median of 30 launches per app on an M1 Pro with warm caches. Tern 0.4.0 and Acrobat 26.003.22210 used different window sizes and zoom settings. [Method and test PDF](https://builtbymatti.github.io/Tern/#comparison) · [Raw timings](https://builtbymatti.github.io/Tern/benchmark/open.csv)
+We tested Tern 0.4.0 and Adobe Acrobat 26.003.22210 on an M1 Pro. Each pair of bars has its own scale. Memory is the median physical footprint of each app and its child processes across six launches. Opening times are medians of 30 launches per app with warm caches. The apps used different window sizes and zoom settings.
+
+[Charts, method and test PDF](https://builtbymatti.github.io/Tern/#comparison) · [Memory readings](https://builtbymatti.github.io/Tern/benchmark/memory.csv) · [Opening times](https://builtbymatti.github.io/Tern/benchmark/open.csv)
 
 ## Find a passage and leave a note
 
