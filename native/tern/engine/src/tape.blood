@@ -1,0 +1,111 @@
+namespace engine
+// What a page wants drawn, in order and in the page's own space, without a size or a screen in mind. A tape is made once
+// and drawn at any zoom.
+@derive(Copy)
+struct Paint { kind:u8, rgb:u32, id:u32 }
+const SOLID:u8 = 0
+const TILES:u8 = 1
+const SHADES:u8 = 2
+// The colour of whoever stamps this tape.
+const GIVEN:u8 = 9
+fn solid(c:u32) -> Paint { Paint{kind:SOLID,rgb:c,id:0} }
+@derive(Copy)
+struct Op { kind:u8, blend:u8, even:bool, paint:Paint, alpha:f32, clip:u32, veil:u32, a:u32, b:u32, box:Area }
+const FILL:u8 = 0
+const STROKE:u8 = 1
+const GLYPHS_OP:u8 = 2
+const PICTURE:u8 = 3
+const SHADE_OP:u8 = 4
+const PUSH:u8 = 5
+const POP:u8 = 6
+const STAMP:u8 = 7
+const SKIP:u8 = 8
+@derive(Copy)
+struct Way { v0:u32, v1:u32, p0:u32, box:Area, c0:u32, c1:u32 }
+// A stretch of a long path, with the rows it touches, so that a band can pass over what is not its business.
+@derive(Copy)
+struct Bit { v0:u32, v1:u32, p0:u32, sx:f32, sy:f32, mx:f32, my:f32, box:Area }
+@derive(Copy)
+struct Clip { up:u32, way:u32, even:bool, hard:bool, box:Area, use0:u32, use1:u32 }
+const NO:u32 = 0xffffffff
+@derive(Copy)
+struct Use { font:u32, form:u32, a:f32, b:f32, c:f32, d:f32, e:f32, f:f32 }
+@derive(Copy)
+struct Nib { wide:f32, cap:u8, join:u8, miter:f32, d0:u32, d1:u32, phase:f32, a:f32, b:f32, c:f32, d:f32 }
+@derive(Copy)
+struct Shot { pic:u32, m:Mat }
+@derive(Copy)
+struct Tile { sub:u32, m:Mat, box:Area, dx:f64, dy:f64 }
+struct Shade { kind:u8, m:Mat, v:Vec<f64>, lut:Vec<u32>, e0:bool, e1:bool, box:Area, back:Option<u32>, mesh:Vec<f32>, tint:Vec<u32>, f:Func, space:Space, dom:Vec<f64>, fm:Mat }
+struct Veil { sub:u32, lum:bool, back:u32, map:Vec<u8> }
+@derive(Copy)
+struct Print { sub:u32, m:Mat }
+// A letter for reading: where it stands, where the next one would, how tall it is, and which part of the text it is.
+@derive(Copy)
+struct Letter { x:f32, y:f32, ax:f32, ay:f32, ux:f32, uy:f32, rise:f32, fall:f32, t0:u32, t1:u32 }
+struct Tape {
+ ops:Vec<Op>, ways:Vec<Way>, bits:Vec<Bit>, verbs:Vec<u8>, pts:Vec<f32>, clips:Vec<Clip>, uses:Vec<Use>, nibs:Vec<Nib>, dashes:Vec<f32>,
+ shots:Vec<Shot>, tiles:Vec<Tile>, shades:Vec<Shade>, veils:Vec<Veil>, prints:Vec<Print>, subs:Vec<Tape>, letters:Vec<Letter>, text:Vec<u8>, box:Area, body:u64,
+}
+fn Tape.new() -> Tape {
+ let c:Vec<Clip> = [Clip{up:NO,way:NO,even:false,hard:false,box:EVERYWHERE,use0:0,use1:0}]
+ Tape{ops:[],ways:[],bits:[],verbs:[],pts:[],clips:move c,uses:[],nibs:[],dashes:[],shots:[],tiles:[],shades:[],veils:[],prints:[],subs:[],letters:[],text:[],box:EVERYWHERE,body:NONE64}
+}
+fn Tape.weight(t:Tape) -> u64 { let n = t.ops.len()*88+t.ways.len()*36+t.bits.len()*44+t.verbs.len()+t.pts.len()*4+t.uses.len()*32+t.letters.len()*40+t.text.len(); for s in t.subs { n+=s.weight() }; for s in t.shades { n+=s.mesh.len()*4+s.tint.len()*4+s.lut.len()*4 }; n }
+const LONG:u32 = 96
+// Close the path that began at these places and give it a number.
+fn Tape.way(mut t:Tape,v0:u64,p0:u64) -> u32 {
+ let box = bounds(t.pts,p0)
+ let v1 = t.verbs.len()
+ let c0 = t.bits.len().to_u32()
+ if (v1-v0).to_u32()>LONG*2 {
+  let v = v0
+  let p = p0
+  let sx:f32 = 0.0
+  let sy:f32 = 0.0
+  let mx:f32 = 0.0
+  let my:f32 = 0.0
+  while v<v1 {
+   let e = std.num.min(v+LONG.to_u64(),v1)
+   let b = Bit{v0:v.to_u32(),v1:e.to_u32(),p0:p.to_u32(),sx:sx,sy:sy,mx:mx,my:my,box:NOWHERE}
+   let r = if v==v0 { NOWHERE } else { Area{x0:sx,y0:sy,x1:sx,y1:sy} }
+   for i in v..e {
+    let k = t.verbs[i]
+    // A ring that is not closed by hand is closed by the next one, or by the end.
+    if k==MOVE && i>v { r=cover(r,Area{x0:mx,y0:my,x1:mx,y1:my}) }
+    if k==CLOSE { sx=mx; sy=my; r=cover(r,Area{x0:mx,y0:my,x1:mx,y1:my}); continue }
+    let n:u64 = if k==CURVE { 3 } else if k==QUAD { 2 } else { 1 }
+    for j in 0..n { let x = t.pts[p+j*2]; let y = t.pts[p+j*2+1]; r=Area{x0:std.f32.min(r.x0,x),y0:std.f32.min(r.y0,y),x1:std.f32.max(r.x1,x),y1:std.f32.max(r.y1,y)}; sx=x; sy=y }
+    if k==MOVE { mx=sx; my=sy }
+    p+=n*2
+   }
+   if e==v1 || t.verbs[e]==MOVE { r=cover(r,Area{x0:mx,y0:my,x1:mx,y1:my}) }
+   b.box=r
+   t.bits.push(b)
+   v=e
+  }
+ }
+ t.ways.push(Way{v0:v0.to_u32(),v1:v1.to_u32(),p0:p0.to_u32(),box:box,c0:c0,c1:t.bits.len().to_u32()})
+ (t.ways.len()-1).to_u32()
+}
+// Whether a path is one upright rectangle.
+fn Tape.square(t:Tape,w:Way) -> bool {
+ let n = (w.v1-w.v0).to_u64()
+ if n<4 || n>6 { return false }
+ let v = t.verbs.view_of()[w.v0.to_u64()..w.v1.to_u64()]
+ if v[0]!=MOVE || v[1]!=LINE || v[2]!=LINE || v[3]!=LINE { return false }
+ let p = t.pts.view_of()[w.p0.to_u64()..t.pts.len()]
+ if n==5 && v[4]==LINE { if p[8]!=p[0] || p[9]!=p[1] { return false } } else if n==5 && v[4]!=CLOSE { return false }
+ if n==6 { if v[4]!=LINE || v[5]!=CLOSE || p[8]!=p[0] || p[9]!=p[1] { return false } }
+ let e:f32 = 0.0005
+ let one = std.f32.abs(p[0]-p[2])<e && std.f32.abs(p[3]-p[5])<e && std.f32.abs(p[4]-p[6])<e && std.f32.abs(p[7]-p[1])<e
+ let two = std.f32.abs(p[1]-p[3])<e && std.f32.abs(p[2]-p[4])<e && std.f32.abs(p[5]-p[7])<e && std.f32.abs(p[6]-p[0])<e
+ one || two
+}
+fn Tape.clip(mut t:Tape,up:u32,way:u32,even:bool) -> u32 {
+ let u = t.clips[up.to_u64()]
+ let w = t.ways[way.to_u64()]
+ let c = if t.square(w) { Clip{up:up,way:NO,even:false,hard:u.hard,box:meet(u.box,w.box),use0:0,use1:0} } else { Clip{up:up,way:way,even:even,hard:true,box:meet(u.box,w.box),use0:0,use1:0} }
+ t.clips.push(c)
+ (t.clips.len()-1).to_u32()
+}

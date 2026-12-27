@@ -1,0 +1,226 @@
+namespace tern
+// The engine is a program of its own beside Tern, and this is the wire to it. Every open document has one, so a
+// file that brings the engine down costs a page and a restart, never the window or what the reader has written.
+// Requests go in one at a time through a pipe, answers come back through another, and pixels lie in memory that
+// both can see. Everything here may run on any thread, as long as whoever talks holds the wire.
+priv const ROOM:u64 = 100663296
+// The last words of it are a note to the engine: a one there means nobody waits for the current drawing any more.
+priv const LAST_WORDS:u64 = 16
+priv fn note(h:u64,v:u64) needs { Mac } { set(number(v),c"getValue:",count_of(pinned(h,c"pane"))+ROOM-LAST_WORDS) }
+priv const OPEN:u32 = 1
+priv const DRAW:u32 = 2
+priv const READ:u32 = 3
+priv const TEXTS:u32 = 4
+priv const SAVE:u32 = 5
+priv fn word_of(b:[u8],i:u64) -> u64 { if i+4>b.len() { return 0 }; b[i].to_u64()|b[i+1].to_u64()<<8|b[i+2].to_u64()<<16|b[i+3].to_u64()<<24 }
+priv fn real_of(b:[u8],i:u64) -> f64 { std.f32.from_bits(word_of(b,i).to_u32()).to_f64() }
+priv fn box_of(b:[u8],i:u64) -> Box { let x = real_of(b,i); let y = real_of(b,i+4); box(x,y,real_of(b,i+8)-x,real_of(b,i+12)-y) }
+priv fn put_word(mut b:Vec<u8>,v:u64) { b.push_u32_le((v&0xffffffff).to_u32()) }
+priv fn put_real(mut b:Vec<u8>,v:f64) { b.push_u32_le(std.f32.to_bits(v.to_f32())) }
+priv fn put_bytes(mut b:Vec<u8>,s:[u8]) { put_word(mut b,s.len()); b.push_bytes(s); while b.len()%4!=0 { b.push(0) } }
+priv fn data_of(b:[u8]) -> u64 needs { Mac } { Mac.from_bytes(Mac.cls(c"NSData"),Mac.sel(c"dataWithBytes:length:"),b) }
+priv fn bytes_of(d:u64) -> Vec<u8> needs { Mac } {
+ let b = Vec.filled<u8>(length(d),0)
+ if !b.is_empty() { Mac.into_bytes(d,Mac.sel(c"getBytes:length:"),mut b.view_of_mut()) }
+ b
+}
+priv fn put_text(mut b:Vec<u8>,s:u64) needs { Mac } { let u = bytes_of(if s==0 { 0 } else { msg(s,c"dataUsingEncoding:",4) }); put_bytes(mut b,u) }
+priv fn text_from(b:[u8]) -> u64 needs { Mac } { let s = auto(msg(alloc(c"NSString"),c"initWithData:encoding:",data_of(b),4)); if s==0 { ns(c"") } else { s } }
+// A process that waits for its first document. Starting one takes a few milliseconds, so there is always one ahead.
+priv fn engine_new() -> u64 needs { Mac } {
+ let tool = msg(msg(Mac.cls(c"NSBundle"),c"mainBundle"),c"URLForAuxiliaryExecutable:",ns(c"tern-engine"))
+ if tool==0 { return 0 }
+ let name = join(ns(c"/tern."),msg(msg(msg(Mac.cls(c"NSUUID"),c"UUID"),c"UUIDString"),c"substringToIndex:",18))
+ let fd = Mac.share(msg(name,c"UTF8String"),0xa02,0,0,0,0,0,0,384)
+ if fd<0 { return 0 }
+ let pane = if Mac.stretch(fd,ROOM.to_i64())==0 { Mac.map(0,ROOM,3,1,fd,0) } else { std.u64.MAX }
+ let _ = Mac.shut(fd)
+ let h = fresh(c"NSObject")
+ pin(h,c"name",name)
+ if pane==std.u64.MAX { engine_name_gone(h); return 0 }
+ let task = fresh(c"NSTask")
+ let args = many()
+ for a in [ns(c"serve"),name,decimal(ROOM)] { set(args,c"addObject:",a) }
+ let into = msg(Mac.cls(c"NSPipe"),c"pipe")
+ let out = msg(Mac.cls(c"NSPipe"),c"pipe")
+ set(task,c"setExecutableURL:",tool)
+ set(task,c"setArguments:",args)
+ set(task,c"setStandardInput:",into)
+ set(task,c"setStandardOutput:",out)
+ set(task,c"setStandardError:",msg(Mac.cls(c"NSFileHandle"),c"fileHandleWithNullDevice"))
+ // One step below the window: scrolling must never wait for drawing.
+ set(task,c"setQualityOfService:",25)
+ // For the same reason it leaves a few cores alone.
+ let info = msg(Mac.cls(c"NSProcessInfo"),c"processInfo")
+ let around = auto(msg(msg(info,c"environment"),c"mutableCopy"))
+ let hands = std.num.max(msg(info,c"activeProcessorCount")*5/8,2)
+ set(around,c"setObject:forKey:",decimal(hands),ns(c"BLOOD_THREADS"))
+ set(task,c"setEnvironment:",around)
+ pin(h,c"pane",number(pane))
+ pin(h,c"task",task)
+ pin(h,c"lock",fresh(c"NSLock"))
+ pin(h,c"door",fresh(c"NSLock"))
+ pin(h,c"to",msg(into,c"fileHandleForWriting"))
+ pin(h,c"from",msg(out,c"fileHandleForReading"))
+ let lane = fresh(c"NSOperationQueue")
+ set(lane,c"setMaxConcurrentOperationCount:",1)
+ set(lane,c"setQualityOfService:",33)
+ pin(h,c"lane",lane)
+ if !yes(task,c"launchAndReturnError:",0) { engine_name_gone(h); let _ = Mac.unmap(pane,ROOM); return 0 }
+ h
+}
+// Once both sides have the memory open, its name has done its work.
+priv fn engine_name_gone(h:u64) needs { Mac } { let n = pinned(h,c"name"); if n!=0 { let _ = Mac.unshare(msg(n,c"UTF8String")); pin(h,c"name",0) } }
+// The one that is ready, or a new one. Main thread.
+priv fn engine_take() -> u64 needs { Mac } {
+ set(get(c"hatchery"),c"waitUntilAllOperationsAreFinished")
+ let h = get(c"spare")
+ if h==0 { return engine_new() }
+ let _ = auto(msg(h,c"retain"))
+ keep(c"spare",0)
+ h
+}
+priv fn engine_hatch() needs { Mac } { if get(c"spare")==0 { enqueue(lane_of(c"hatchery",1),c"hatch:",0) } }
+priv fn engine_back(h:u64) needs { Mac } { if h==0 { return }; if get(c"spare")==0 && pinned(h,c"broken")==0 { keep(c"spare",h) } else { engine_end(h) } }
+// Work that is under way loses its other end and gives up. What it held is let go after it, on its own lane.
+priv fn engine_end(h:u64) needs { Mac } {
+ if h==0 { return }
+ let lane = pinned(h,c"lane")
+ set(lane,c"cancelAllOperations")
+ pin(h,c"broken",number(1))
+ set(pinned(h,c"task"),c"terminate")
+ enqueue(lane,c"farewell:",h)
+}
+priv fn engine_gone(h:u64) needs { Mac } {
+ set(pinned(h,c"to"),c"closeFile")
+ set(pinned(h,c"from"),c"closeFile")
+ engine_name_gone(h)
+ let pane = count_of(pinned(h,c"pane"))
+ pin(h,c"pane",0)
+ if pane!=0 { let _ = Mac.unmap(pane,ROOM) }
+}
+// Whoever talks holds the wire. The window never waits longer for it than a reader would forgive.
+// There is a door in front of it: whoever stands in the door is next, so work that follows work in the background
+// cannot keep the window out.
+priv fn hold_wire(h:u64,patience:f64=0.0) -> bool needs { Mac } {
+ if h==0 || pinned(h,c"broken")!=0 { return false }
+ let lock = pinned(h,c"lock")
+ let door = pinned(h,c"door")
+ if patience>0.0 {
+  let until = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),patience)
+  if !yes(door,c"lockBeforeDate:",until) { return false }
+  let got = yes(lock,c"lockBeforeDate:",until)
+  set(door,c"unlock")
+  if !got { return false }
+ } else {
+  set(door,c"lock")
+  set(lock,c"lock")
+  set(door,c"unlock")
+ }
+ if pinned(h,c"broken")!=0 { set(lock,c"unlock"); return false }
+ true
+}
+priv fn free_wire(h:u64) needs { Mac } { set(pinned(h,c"lock"),c"unlock") }
+priv fn drink_all(fd:i32,mut b:Vec<u8>) -> bool needs { Mac } {
+ let at:u64 = 0
+ let end = b.len()
+ while at<end {
+  let n = Mac.drink(fd,mut b.slice_mut(at,end))
+  if n<=0 { return false }
+  at+=n.to_u64()
+ }
+ true
+}
+// Ask and wait. The answer begins with how it went; an empty one means the engine is gone.
+priv fn talk(h:u64,b:[u8]) -> Vec<u8> needs { Mac } {
+ let none:Vec<u8> = []
+ let to = msg(pinned(h,c"to"),c"fileDescriptor").to_u32().to_i32()
+ let from = msg(pinned(h,c"from"),c"fileDescriptor").to_u32().to_i32()
+ let all:Vec<u8> = Vec.with_capacity_u8(b.len()+4)
+ put_word(mut all,b.len())
+ all.push_bytes(b)
+ let at:u64 = 0
+ while at<all.len() {
+  let n = Mac.pour(to,all.view_of()[at..])
+  if n<=0 { pin(h,c"broken",number(1)); return none }
+  at+=n.to_u64()
+ }
+ let head = Vec.filled<u8>(4,0)
+ if !drink_all(from,mut head) { pin(h,c"broken",number(1)); return none }
+ let n = word_of(head,0)
+ if n<4 || n>1000000000 { pin(h,c"broken",number(1)); return none }
+ let out = Vec.filled<u8>(n,0)
+ if !drink_all(from,mut out) { pin(h,c"broken",number(1)); return none }
+ out
+}
+// 0 opened, 3 no PDF, 4 locked, 5 beyond repair, 6 not there, 9 the engine did not survive it.
+priv fn engine_open(h:u64,path:u64,secret:u64) -> Vec<u8> needs { Mac } {
+ let b:Vec<u8> = []
+ put_word(mut b,OPEN.to_u64())
+ put_text(mut b,path)
+ put_text(mut b,secret)
+ let r:Vec<u8> = []
+ if hold_wire(h) { r=talk(h,b); engine_name_gone(h); free_wire(h) }
+ if r.len()<4 { r=[9,0,0,0] }
+ r
+}
+// A request for pixels: which page, how it is turned, how large the whole page would be and which part is wanted.
+priv fn draw_request(from:u64,turn:u64,full_w:u64,full_h:u64,x:u64,y:u64,w:u64,h:u64,changes:[u8]) -> Vec<u8> {
+ let b:Vec<u8> = Vec.with_capacity_u8(changes.len()+64)
+ for v in [DRAW.to_u64(),from,turn,full_w,full_h,x,y,w,h,stride_of(w)] { put_word(mut b,v) }
+ put_bytes(mut b,changes)
+ b
+}
+// Pixels a row takes in memory. The graphics hardware wants its rows on even places.
+priv fn stride_of(w:u64) -> u64 { (w+15)/16*16 }
+// What the engine has just drawn, as a surface the window server reads without another copy.
+priv fn surface_from(pane:u64,w:u64,h:u64) -> u64 needs { Mac } {
+ let d = msg(Mac.cls(c"NSMutableDictionary"),c"dictionary")
+ let row = stride_of(w)*4
+ for (k,v) in [(c"IOSurfaceWidth",w),(c"IOSurfaceHeight",h),(c"IOSurfaceBytesPerElement",4u64),(c"IOSurfaceBytesPerRow",row),(c"IOSurfacePixelFormat",1111970369)] { set(d,c"setObject:forKey:",number(v),ns(k)) }
+ let s = auto(msg(alloc(c"IOSurface"),c"initWithProperties:",d))
+ if s==0 { return 0 }
+ set(s,c"setAttachment:forKey:",srgb_plist(),ns(c"IOSurfaceColorSpace"))
+ set(s,c"lockWithOptions:seed:")
+ let to = msg(s,c"baseAddress")
+ let wide = msg(s,c"bytesPerRow")
+ if wide==row { let _ = Mac.copy(to,pane,row*h) } else { for y in 0..h { let _ = Mac.copy(to+y*wide,pane+y*row,w*4) } }
+ set(s,c"unlockWithOptions:seed:")
+ s
+}
+priv fn srgb_plist() -> u64 needs { Mac } {
+ if get(c"srgbPlist")==0 { let s = Mac.space_named(ns(c"kCGColorSpaceSRGB")); let p = Mac.space_plist(s); keep(c"srgbPlist",p); Mac.let_go(p); Mac.let_go(s) }
+ get(c"srgbPlist")
+}
+// The same as an ordinary picture, for the small sheets, the desk and the printer.
+priv fn picture_from(pane:u64,w:u64,h:u64) -> u64 needs { Mac } {
+ let row = stride_of(w)*4
+ let bytes = msg(Mac.cls(c"NSData"),c"dataWithBytes:length:",pane,row*h)
+ let from = Mac.supply(bytes)
+ let space = Mac.space_named(ns(c"kCGColorSpaceSRGB"))
+ let i = Mac.image(w,h,8,32,row,space,8198,from,0,0,0)
+ Mac.let_go(from)
+ Mac.let_go(space)
+ auto(i)
+}
+// One page as a picture, on whatever thread asks for it.
+priv fn engine_picture(h:u64,ask_for:[u8],w:u64,ht:u64) -> u64 needs { Mac } {
+ if w==0 || ht==0 || stride_of(w)*ht*4+LAST_WORDS>ROOM || !hold_wire(h) { return 0 }
+ note(h,0)
+ let r = talk(h,ask_for)
+ // A note that was meant for the drawing before this one.
+ if r.len()>=4 && word_of(r,0)==SHELVED { note(h,0); r=talk(h,ask_for) }
+ let i = if r.len()>=4 && word_of(r,0)==0 { picture_from(count_of(pinned(h,c"pane")),w,ht) } else { 0 }
+ free_wire(h)
+ i
+}
+test "numbers survive the wire" {
+ let b:Vec<u8> = []
+ put_word(mut b,4000000000)
+ put_real(mut b,-12.5)
+ put_bytes(mut b,"abcde")
+ assert b.len()==20
+ assert word_of(b,0)==4000000000 && real_of(b,4)==-12.5 && word_of(b,8)==5 && b[16]==101 && b[17]==0
+ assert word_of(b,18)==0
+}
+test "a row of pixels starts on an even place" { assert stride_of(1)==16 && stride_of(16)==16 && stride_of(17)==32 }

@@ -2,6 +2,8 @@ namespace tern
 // `Tern.app/Contents/MacOS/Tern --verify` runs the real app on the bundled sample and checks it from the
 // inside: real frames, real hit tests, real key and mouse events, real files. The window stays behind
 // everything else, settings live in memory, and the files it writes are removed again.
+// Three short pages behind the password "tern".
+priv const LOCKED:std.ffi.CStr = c"JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0NvdW50IDMvS2lkc1s1IDAgUiA3IDAgUiA5IDAgUl0+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKNCAwIG9iago8PC9MZW5ndGggODQ+PnN0cmVhbQo6xCde26BDT609p0H4RQJQK90zBwcJLuPXJq6QLh6gNzhSaJikKGZCYAqOf0kVGBcUTfdE0+ziMu1NsSxNXHbLb1ibi1B+dQYTwgT6ZkIra/9i2y0KZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8L1R5cGUvUGFnZS9QYXJlbnQgMiAwIFIvTWVkaWFCb3hbMCAwIDYxMiA3OTJdL0NvbnRlbnRzIDQgMCBSL1Jlc291cmNlczw8L0ZvbnQ8PC9GIDMgMCBSPj4+Pj4+CmVuZG9iago2IDAgb2JqCjw8L0xlbmd0aCA3OD4+c3RyZWFtCvgOWI2T2+IEk6XX3BOA+2SqEK1p35+HzsLwaw+hEQUVdIVGws8cCEGJmPSzUqXUKt1C+KZnPd6ZiQ5Cr4snNN3Co7O2AW+Dr7M5m8nUsgplbmRzdHJlYW0KZW5kb2JqCjcgMCBvYmoKPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgNjEyIDc5Ml0vQ29udGVudHMgNiAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YgMyAwIFI+Pj4+Pj4KZW5kb2JqCjggMCBvYmoKPDwvTGVuZ3RoIDUxPj5zdHJlYW0Kzoj/kOu47temi6H/qP2TJZYgIGaIb9jhvtTPounUvikxUdUyki8jmAJbZ4vHsPJrZAEXCmVuZHN0cmVhbQplbmRvYmoKOSAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCA2MTIgNzkyXS9Db250ZW50cyA4IDAgUi9SZXNvdXJjZXM8PC9Gb250PDwvRiAzIDAgUj4+Pj4+PgplbmRvYmoKeHJlZgowIDEwCjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU0IDAwMDAwIG4gCjAwMDAwMDAxMTcgMDAwMDAgbiAKMDAwMDAwMDE4MCAwMDAwMCBuIAowMDAwMDAwMzExIDAwMDAwIG4gCjAwMDAwMDA0MjIgMDAwMDAgbiAKMDAwMDAwMDU0NyAwMDAwMCBuIAowMDAwMDAwNjU4IDAwMDAwIG4gCjAwMDAwMDA3NTYgMDAwMDAgbiAKdHJhaWxlcjw8L1NpemUgMTAvUm9vdCAxIDAgUi9JRFs8YjhiNDUzYTNkYWU2ODRhNWE3YWMwYjcxZWM4MmE4MzA+PGI4YjQ1M2EzZGFlNjg0YTVhN2FjMGI3MWVjODJhODMwPl0vRW5jcnlwdDw8L0ZpbHRlci9TdGFuZGFyZC9WIDIvUiAzL0xlbmd0aCAxMjgvUCAtMS9PPDBhYjU5NDQzODhmOTAzODhlNzRlNTQ1ODQxMjVjZTE0MmJlMGRlMjRjNmIwZDM3NzQ2ZTA3NWI4OTE3NTY2NzE+L1U8MzI3Y2I1NzIzMmIyNjdmMTk2MjZiZmRiMWMyNWY1OTkwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD4+Pj4+CnN0YXJ0eHJlZgo4NjcKJSVFT0YK"
 priv fn check(ok:bool,what:std.ffi.CStr) needs { Mac } {
  keep(c"checked",number(count_of(get(c"checked"))+1))
  if ok { return }
@@ -17,11 +19,25 @@ priv fn pump(seconds:f64=0.03) needs { Mac } {
 priv fn stroke(code:u64,flags:u64=0,chars:std.ffi.CStr=c"") -> u64 needs { Mac } {
  Mac.key(Mac.cls(c"NSEvent"),Mac.sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),10,Point{x:0.0,y:0.0},flags,Mac.now(),msg(win(),c"windowNumber"),0,ns(chars),ns(chars),0,code.to_u16())
 }
-priv fn mouse(kind:u64,x:f64,y:f64) -> u64 needs { Mac } {
+priv fn mouse(kind:u64,x:f64,y:f64,clicks:u64=1) -> u64 needs { Mac } {
  let q = Mac.turn_point(root(),Mac.sel(c"convertPoint:toView:"),Point{x:x,y:y},0)
- Mac.mouse(Mac.cls(c"NSEvent"),Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),kind,q,0,Mac.now(),msg(win(),c"windowNumber"),0,0,1,1.0)
+ Mac.mouse(Mac.cls(c"NSEvent"),Mac.sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),kind,q,0,Mac.now(),msg(win(),c"windowNumber"),0,0,clicks,1.0)
 }
 priv fn queue(e:u64) needs { Mac } { set(app(),c"postEvent:atStart:",e,0) }
+// A locked screen shows every window a little enlarged, and events that went through the queue come back
+// moved by as much. So a trial event says first where it arrives, and the real one starts from there.
+priv fn queue_at(kind:u64,x:f64,y:f64) needs { Mac } {
+ let from = Point{x:x,y:y}
+ for _ in 0..4u64 {
+  set(app(),c"postEvent:atStart:",mouse(kind,from.x,from.y),1)
+  let e = msg(app(),c"nextEventMatchingMask:untilDate:inMode:dequeue:",1u64<<kind,0,ns(c"kCFRunLoopDefaultMode"),1)
+  if e==0 { break }
+  let at = Mac.turn_point(root(),Mac.sel(c"convertPoint:fromView:"),Mac.point(e,Mac.sel(c"locationInWindow"),0),0)
+  if (at.x-x).abs()<0.05 && (at.y-y).abs()<0.05 { break }
+  from=Point{x:from.x+x-at.x,y:from.y+y-at.y}
+ }
+ queue(mouse(kind,from.x,from.y))
+}
 priv fn walk(host:u64,out:u64) needs { Mac } {
  if host==0 || yes(host,c"isHidden") { return }
  if is_a(host,c"TernButton") { set(out,c"addObject:",host); return }
@@ -120,7 +136,7 @@ priv fn check_card(v:u64) needs { Mac } {
  check(near(room.w-right,PAD),c"a card leaves its cells the same space on the right")
  if room.h==CARD { check(near(room.h-foot,PAD) && near(frame_of(item(cells,0)).y,PAD),c"a card leaves its cells the same space above and below") }
 }
-priv fn sheet_seat(i:u64) -> Box needs { Mac } { let p = page_at(i); seat_of(Mac.rect(p,Mac.sel(c"boundsForBox:"),1),p) }
+priv fn sheet_seat(i:u64) -> Box needs { Mac } { let p = page_at(i); seat_of(crop_of(p),p) }
 priv fn resize(w:f64,h:f64) needs { Mac } {
  let _ = Mac.pair(win(),Mac.sel(c"setContentSize:"),w,h,0)
  pump(0.02)
@@ -193,9 +209,9 @@ priv fn check_layouts() needs { Mac } {
  let was = depth()
  zoom_to(2.0); zoom_to(1.0); zoom_to(2.0)
  check(here()==1,c"zooming stays on the page being read")
- check(real(pdf(),c"scaleFactor")==2.0 && was<depth(),c"zooming changes the size of the paper")
+ check(scale_now()==2.0 && was<depth(),c"zooming changes the size of the paper")
  run(8,0)
- check((real(pdf(),c"scaleFactor")-fitted(bounds_of(pdf()).w,772.0,680.0,790.0,false)).abs()<0.001,c"fit width fits the width")
+ check((scale_now()-fitted(bounds_of(pdf()).w,772.0,680.0,790.0,false)).abs()<0.001,c"fit width fits the width")
  run(43,0)
  check(sheet_seat(here()).h<=772.0-TOP-FOOT+1.0,c"fit page shows the whole page")
  run(8,0); go(0)
@@ -212,7 +228,7 @@ priv fn check_seams() needs { Mac } {
  check(msg(root(),c"subviews")!=0 && !yes(head,c"isHidden") && yes(side,c"isHidden"),c"paper that fits has no seam beside the rail")
  for (scale,slid) in [(3.0f64,0.0f64),(3.0,10.0),(3.0,200.0),(1.8,20.0)] {
   zoom_to(scale)
-  move_to(sheet_of(page_at(0)).x+slid/unit(),depth()); pump()
+  move_to(sheet_of(page_at(0)).x+slid,depth()); pump()
   let out = low(slid,SIDE)
   check((under_rail()-out).abs()<=0.51 && yes(side,c"isHidden")==(slid==0.0),c"the seam comes out exactly as far as paper has gone under the rail")
   if slid>0.0 {
@@ -322,8 +338,8 @@ priv fn check_pointer() needs { Mac } {
   queue(mouse(2,x,s.y+40.0+row*1.1))
   rail_press(mouse(1,x,s.y+40.0),first)
   drain(); pump()
-  if held { check(msg(doc(),c"indexForPage:",p)==0,c"Escape puts a dragged sheet back") }
-  else { check(msg(doc(),c"indexForPage:",p)==1 && here()==1,c"a dragged sheet moves its page"); run(29,0); pump(); check(msg(doc(),c"indexForPage:",p)==0,c"and undo moves it back") }
+  if held { check(index_of(p)==0,c"Escape puts a dragged sheet back") }
+  else { check(index_of(p)==1 && here()==1,c"a dragged sheet moves its page"); run(29,0); pump(); check(index_of(p)==0,c"and undo moves it back") }
  }
  let icon = msg(app(),c"applicationIconImage")
  check(icon!=0 && yes(icon,c"isValid"),c"the app has its icon")
@@ -346,39 +362,46 @@ priv fn check_menus() needs { Mac } {
  // The right button is about what is under it: a small sheet, the paper, chosen words, a field.
  let third = seat(msg(get(c"list"),c"viewWithTag:",ROWS+2))
  queue(stroke(125)); queue(stroke(36))
- check(context(mouse(3,third.x+third.w/2.0,third.y+60.0)) && msg(page_at(2),c"rotation")==90 && msg(page_at(0),c"rotation")==0,c"the menu on a small sheet is about that sheet")
+ check(context(mouse(3,third.x+third.w/2.0,third.y+60.0)) && turn_of(page_at(2))==90 && turn_of(page_at(0))==0,c"the menu on a small sheet is about that sheet")
  run(29,0); pump(); go(0)
  let sheet = sheet_seat(0)
  let on_paper = mouse(3,sheet.x+sheet.w/2.0,sheet.y+sheet.h*0.5)
  queue(stroke(125)); queue(stroke(125)); queue(stroke(36))
- check(context(on_paper) && msg(page_at(0),c"rotation")==90,c"the menu on the paper is about the page under the pointer")
+ check(context(on_paper) && turn_of(page_at(0))==90,c"the menu on the paper is about the page under the pointer")
  run(29,0); pump(); go(0)
  let had = marks_on(page_at(0))
  find_words(c"Light gives"); queue(stroke(125)); queue(stroke(125)); queue(stroke(36))
  check(context(on_paper) && marks_on(page_at(0))==had+1,c"with words chosen the menu is about the words")
- run(29,0); pump(); set(pdf(),c"clearSelection")
+ run(29,0); pump(); chosen_drop()
  check(!yes(win(),c"isDocumentEdited"),c"and all of it can be undone")
  find_open(ns(c"light")); let f = seat(get(c"query"))
  queue(stroke(126)); queue(stroke(36))
  check(context(mouse(3,f.x+20.0,f.y+f.h/2.0)) && pen_allows(90),c"in a field the menu is about writing")
  find_close(false); go(0)
 }
-priv fn same_words(p:u64,text:u64) -> bool needs { Mac } { yes(msg(p,c"string"),c"isEqualToString:",text) }
-priv fn marks_on(p:u64) -> u64 needs { Mac } { count(msg(p,c"annotations")) }
-priv fn note_on(p:u64) -> u64 needs { Mac } { let all = msg(p,c"annotations"); for i in 0..count(all) { if mark_kind(item(all,i))==4 { return item(all,i) } }; 0 }
+priv fn same_words(p:u64,text:u64) -> bool needs { Mac } { yes(page_text(p),c"isEqualToString:",text) }
+priv fn marks_on(p:u64) -> u64 needs { Mac } { let _ = letters_now(p); count(pinned(p,c"marks")) }
+priv fn note_on(p:u64) -> u64 needs { Mac } { let all = pinned(p,c"marks"); for i in 0..count(all) { if mark_kind(item(all,i))==NOTE { return item(all,i) } }; 0 }
 priv fn find_words(text:std.ffi.CStr) needs { Mac } {
- set(pdf(),c"setCurrentSelection:animate:",msg(doc(),c"findString:fromSelection:withOptions:",ns(text),0,1),0)
+ for i in 0..pages() {
+  let r = Mac.span(page_text(page_at(i)),Mac.sel(c"rangeOfString:"),ns(text))
+  if r.len>0 && r.at<NOWHERE { choose_words(one(piece(page_at(i),r.at,r.len))); return }
+ }
+ check(false,c"the sample still has the words the checks look for")
 }
+// What is on screen for a page: its pixels, one of them by its place on the page from the top left.
+priv fn inked(p:u64) -> bool needs { Mac } { let l = pinned(p,c"leaf"); l!=0 && msg(pinned(l,c"pic"),c"contents")!=0 && count_of(pinned(l,c"key"))==count_of(pinned(l,c"key0")) }
+priv fn wait_for_ink(p:u64) -> bool needs { Mac } { for _ in 0..200u64 { if inked(p) { return true }; pump(0.01) }; false }
 priv fn check_edits() needs { Mac } {
  let p = page_at(0)
  let q = page_at(1)
  go(0)
- run(12,0); pump(); check(msg(p,c"rotation")==90 && here()==0,c"rotate turns the page")
- run(29,0); pump(); check(msg(p,c"rotation")==0,c"undo turns it back")
- run(30,0); pump(); check(msg(p,c"rotation")==90,c"redo turns it again")
- run(17,0); pump(); check(msg(p,c"rotation")==0,c"rotate left is the other way")
+ run(12,0); pump(); check(turn_of(p)==90 && here()==0,c"rotate turns the page")
+ run(29,0); pump(); check(turn_of(p)==0,c"undo turns it back")
+ run(30,0); pump(); check(turn_of(p)==90,c"redo turns it again")
+ run(17,0); pump(); check(turn_of(p)==0,c"rotate left is the other way")
  run(29,0); pump(); run(29,0); pump()
- check(msg(p,c"rotation")==0 && !yes(win(),c"isDocumentEdited"),c"undoing everything leaves nothing to save")
+ check(turn_of(p)==0 && !yes(win(),c"isDocumentEdited"),c"undoing everything leaves nothing to save")
  run(20,0); pump(); check(pages()==4 && page_at(0)==p && here()==1,c"duplicate puts the copy behind the page")
  run(29,0); pump(); check(pages()==3,c"undo removes the copy")
  go(0); run(19,0); pump(); check(page_at(1)==p && here()==1,c"move later moves the page and stays on it")
@@ -392,15 +415,17 @@ priv fn check_edits() needs { Mac } {
  // Dragging over words selects them, in Tern's own tone and not in the system's accent.
  go(0)
  find_words(c"Light gives")
- let words_at = line_seat(item(msg(msg(pdf(),c"currentSelection"),c"selectionsByLine"),0))
- set(pdf(),c"clearSelection")
+ let words_at = chosen_lines()[0]
+ chosen_drop()
  let middle = words_at.y+words_at.h/2.0
- queue(mouse(6,words_at.x+words_at.w*0.5,middle)); queue(mouse(6,words_at.x+words_at.w-1.0,middle)); queue(mouse(2,words_at.x+words_at.w-1.0,middle))
+ drain()
+ queue_at(6,words_at.x+words_at.w*0.5,middle)
+ queue_at(6,words_at.x+words_at.w-1.0,middle)
+ queue_at(2,words_at.x+words_at.w-1.0,middle)
  let press_at = mouse(1,words_at.x+1.0,middle)
- set(touched(press_at),c"mouseDown:",press_at)
- let picked = msg(pdf(),c"currentSelection")
- check(same(msg(picked,c"string"),c"Light gives"),c"dragging over words selects exactly those words")
- check(yes(msg(picked,c"color"),c"isEqual:",color(on_paper(CHOSEN))),c"selected words wear thin ink")
+ set(win(),c"sendEvent:",press_at)
+ check(same(chosen_text(),c"Light gives"),c"dragging over words selects exactly those words")
+ check(Mac.same_tone(msg(pinned(pinned(p,c"leaf"),c"washChosen"),c"fillColor"),cg(color(COAL,CHOSEN)))!=0,c"selected words wear thin ink")
  drain()
  // Words become marks with one highlighter and one pen, and every step can be undone.
  let had = marks_on(p)
@@ -408,14 +433,14 @@ priv fn check_edits() needs { Mac } {
   go(0)
   find_words(c"Light gives"); selection_bar()
   let bar = get(c"selection")
-  let line = line_seat(item(msg(msg(pdf(),c"currentSelection"),c"selectionsByLine"),0))
+  let line = chosen_lines()[0]
   let at = frame_of(bar)
   check(!yes(bar,c"isHidden") && (at.y+at.h<=line.y || at.y>=line.y+line.h),c"the tools sit beside the words, not on them")
   check_card(bar)
   run(tag,0); pump()
-  let a = msg(msg(p,c"annotations"),c"lastObject")
+  let a = msg(pinned(p,c"marks"),c"lastObject")
   check(marks_on(p)==had+1 && yes(bar,c"isHidden") && !has_words(),c"one click marks the words")
-  check(mark_kind(a)==kind && yes(msg(a,c"color"),c"isEqual:",color(tone)),c"a highlight is yellow and a line is black")
+  check(mark_kind(a)==kind && count_of(pinned(a,c"rgb"))==tone && wait_for_ink(p),c"a highlight is yellow and a line is black")
   run(29,0); pump(); check(marks_on(p)==had,c"undo lifts the mark")
   run(30,0); pump(); check(marks_on(p)==had+1,c"redo sets it again")
   mark_bar(a,p); check_card(get(c"markBar"))
@@ -436,20 +461,20 @@ priv fn check_edits() needs { Mac } {
  pen_act(93); check(pen_allows(90),c"select all selects")
  check(key_down(stroke(36,1048576)),c"Command-Return keeps the note"); pump()
  let n = note_on(p)
- check(get(c"note")==0 && n!=0 && same(msg(n,c"contents"),c"Check this"),c"the note is on the page")
- note_card(p,n,Mac.rect(n,Mac.sel(c"bounds"),0)); check_card(get(c"note"))
+ check(get(c"note")==0 && n!=0 && same(pinned(n,c"words"),c"Check this"),c"the note is on the page")
+ note_card(p,n,mark_box(n)); check_card(get(c"note"))
  set(get(c"noteText"),c"setString:",ns(c"Checked")); note_close(true); pump()
- check(same(msg(n,c"contents"),c"Checked"),c"a note can be rewritten")
- run(29,0); pump(); check(same(msg(n,c"contents"),c"Check this"),c"and undo brings the old words back")
+ check(same(pinned(n,c"words"),c"Checked"),c"a note can be rewritten")
+ run(29,0); pump(); check(same(pinned(n,c"words"),c"Check this"),c"and undo brings the old words back")
  run(29,0); pump(); check(marks_on(p)==had && note_on(p)==0,c"an undone note is gone")
  // A note from another app may be empty. Reading it is safe and changes nothing.
- let mute = auto(Mac.frame(alloc(c"PDFAnnotation"),Mac.sel(c"initWithBounds:forType:withProperties:"),box(20.0,20.0,20.0,20.0),ns(c"Text"),0,0))
- set(p,c"addAnnotation:",mute)
- note_card(p,mute,Mac.rect(mute,Mac.sel(c"bounds"),0)); note_close(true)
+ let mute = mark_make(NOTE,[box(20.0,20.0,20.0,20.0)],CHALK,0)
+ set(pinned(p,c"marks"),c"addObject:",mute)
+ note_card(p,mute,mark_box(mute)); note_close(true)
  check(note_on(p)!=0 && !yes(win(),c"isDocumentEdited"),c"an empty note survives being read")
  edit(REWRITE,p,pair_of(mute,ns(c"Now it speaks"))); pump(); run(29,0); pump()
- check(length(msg(mute,c"contents"))==0,c"and goes back to being empty")
- set(p,c"removeAnnotation:",mute)
+ check(length(pinned(mute,c"words"))==0,c"and goes back to being empty")
+ set(pinned(p,c"marks"),c"removeObjectIdenticalTo:",mute)
  note_new(); note_close(true); check(marks_on(p)==had && !yes(win(),c"isDocumentEdited"),c"an empty note was never there")
  marker(true); find_words(c"The curve"); mark_words(9); pump()
  check(marks_on(q)==1 && raised(c"marking"),c"the marker stays in your hand"); marker(false)
@@ -457,14 +482,15 @@ priv fn check_edits() needs { Mac } {
  resize(540.0,400.0); find_words(c"The curve"); run(11,0); pump()
  let small = frame_of(get(c"note"))
  check(small.y>=8.0 && small.y+small.h<=frame_of(get(c"tray")).y,c"in the smallest window a note leaves the page bar alone")
- note_close(true); set(pdf(),c"clearSelection"); resize(1120.0,772.0)
+ note_close(true); chosen_drop(); resize(1120.0,772.0)
  go(0)
 }
 priv fn wait_for_text() needs { Mac } { for _ in 0..400u64 { if all_read() { break }; pump(0.01) }; check(all_read(),c"the whole document is read") }
 priv fn check_matches(word:std.ffi.CStr) needs { Mac } {
  let last:u64 = 0
  for i in 0..hits_count() {
-  check(same(msg(msg(selection_at(i),c"string"),c"lowercaseString"),word),c"every match is the word that was asked for")
+  let k = match_at(i)
+  check(same(msg(text_in(item(k,0),count_of(item(k,1)),count_of(item(k,2))),c"lowercaseString"),word),c"every match is the word that was asked for")
   let on = peek_hit(i,0)
   check(on>=last && on<pages(),c"matches run from the first page to the last")
   last=on
@@ -490,13 +516,13 @@ priv fn check_find() needs { Mac } {
  check(same(msg(get(c"tally"),c"stringValue"),c"1 of 4"),c"find says where it is")
  step_hit(false); check(count_of(get(c"hit"))==1,c"next goes on")
  step_hit(true); step_hit(true); check(count_of(get(c"hit"))==3,c"previous goes round from the first to the last")
- let seen = seat_of(Mac.rect(get(c"match"),Mac.sel(c"boundsForPage:"),page_at(peek_hit(3,0))),page_at(peek_hit(3,0)))
+ let seen = seat_of(hull(piece_lines(get(c"match"))),page_at(peek_hit(3,0)))
  check(seen.y>=TOP && seen.y+seen.h<=bounds_of(root()).h-FOOT+1.0,c"the match is on screen and nothing covers it")
  // Pages that move take their text along.
  let p = page_at(0)
  edit(MOVE,p,number(2)); pump(0.1)
  check(hits_count()==n,c"moving a page keeps every match"); check_matches(c"light")
- edit(INSERT,auto(msg(p,c"copy")),number(0)); pump(0.1)
+ edit(INSERT,page_twin(p),number(0)); pump(0.1)
  check(hits_count()>n,c"a duplicated page can be searched too"); check_matches(c"light")
  run(29,0); pump(0.1); run(29,0); pump(0.1)
  check(hits_count()==n && page_at(0)==p,c"and undo counts as before")
@@ -511,7 +537,7 @@ priv fn check_find() needs { Mac } {
  set(get(c"query"),c"setStringValue:",ns(c"light")); asked()
  find_close(true)
  check(!finding() && has_words(),c"closing find leaves the match selected")
- set(pdf(),c"clearSelection"); set_hidden(c"selection",true)
+ chosen_drop(); set_hidden(c"selection",true)
  // The lanes that read the file finish in any order. Here the last page comes in first.
  go(0); index_drop()
  for i in 0..pages() { pin(page_at(i),c"folded",0) }
@@ -532,10 +558,112 @@ priv fn plain_pen_in(t:u64) -> bool needs { Mac } {
 // One page as a lane would hand it over, at a moment of our choosing.
 priv fn hand_in(i:u64) needs { Mac } {
  let job = many()
- set(job,c"addObject:",get(c"edition")); set(job,c"addObject:",number(i))
- let done = many()
- set(done,c"addObject:",job); set(done,c"addObject:",one(fold_text(msg(page_at(i),c"string"))))
- read_done(done); recount()
+ for o in [engine(),get(c"edition"),number(i),number(1),one(fold_text(page_text(page_at(i))))] { set(job,c"addObject:",o) }
+ read_done(job); recount()
+}
+// The paper itself: every page on screen is drawn, sharp at every size, and follows whatever happens to it.
+priv fn check_paper() needs { Mac } {
+ go(0)
+ let p = page_at(0)
+ check(wait_for_ink(p),c"the first page is drawn")
+ for scale in [0.5f64,1.0,2.0,3.4] {
+  zoom_to(scale)
+  check(wait_for_ink(p),c"a page is drawn again when its size changes")
+  let l = pinned(p,c"leaf")
+  let r = seat_on(0)
+  let px = density()
+  let pic = msg(pinned(l,c"pic"),c"contents")
+  let whole = r.w*px*r.h*px<=WHOLE
+  if whole { check(near(msg(pic,c"width").to_f64(),r.w*px) && near(msg(pic,c"height").to_f64(),r.h*px),c"one point of ink for every point of the screen") }
+ }
+ zoom_to(8.0); go(0)
+ for _ in 0..200u64 { let c = pinned(p,c"leaf"); if pinned(c,c"nearPart")!=0 && near((count_of(pinned(c,c"nearKey"))>>20&0xfffff).to_f64(),seat_on(0).w*density()) { break }; pump(0.01) }
+ let l = pinned(p,c"leaf")
+ let close = pinned(l,c"near")
+ let part = Mac.rect(close,Mac.sel(c"frame"),0)
+ let b = bounds_of(clip())
+ let sheet = seat_on(0)
+ check(pinned(l,c"nearPart")!=0 && !yes(close,c"isHidden") && near(msg(msg(close,c"contents"),c"width").to_f64(),part.w*density()),c"close up, the part on screen has every point of ink")
+ check(sheet.x+part.x<=high(b.x,sheet.x)+0.6 && sheet.x+part.x+part.w>=low(b.x+b.w,sheet.x+sheet.w)-0.6 && sheet.y+part.y+part.h>=b.y+b.h-0.6,c"and covers all of the window")
+ run(8,0); go(0)
+ // Whatever the scale, the place under two fingers stays there.
+ let q = Point{x:700.0,y:400.0}
+ let fake = mouse(6,q.x,q.y)
+ let was = off_sheet(spot(fake,sheets()),crop_of(p),turn_of(p),seat_on(0))
+ zoom_about(2.6,fake)
+ let now = off_sheet(spot(fake,sheets()),crop_of(p),turn_of(p),seat_on(0))
+ check((was.x-now.x).abs()<=0.6 && (was.y-now.y).abs()<=0.6 && scale_now()==2.6,c"zooming with two fingers holds on to what is under them")
+ run(8,0); go(0)
+ // One word with two clicks, one line with three.
+ find_words(c"Light gives")
+ let first = chosen_lines()[0]
+ let line = chosen_lines()[0]
+ let at = Point{x:first.x+6.0,y:first.y+first.h/2.0}
+ chosen_drop()
+ for (clicks,want) in [(2u64,c"Light"),(3,c"")] {
+  queue(mouse(2,at.x,at.y))
+  let _ = choose_by_hand(mouse(1,at.x,at.y,clicks))
+  if clicks==2 { check(same(chosen_text(),want),c"two clicks take a word") }
+  else { check(length(chosen_text())>=11 && chosen_lines().len()==1 && near(chosen_lines()[0].y,line.y),c"three clicks take a line") }
+ }
+ drain(); chosen_drop()
+ // Chosen words can run over the end of a page.
+ choose_between(Perch{page:0,at:3},Perch{page:1,at:4})
+ check(count(chosen())==2 && item(item(chosen(),1),0)==page_at(1) && count_of(item(item(chosen(),1),2))>=4,c"words can be chosen across two pages")
+ chosen_drop()
+ check(same(ns(cursor_at(Point{x:-40.0,y:20.0})),c"arrowCursor"),c"beside the paper the pointer is an arrow")
+ // The engine can go away at any moment. Tern starts another one and goes on where it was.
+ let old = engine()
+ set(pinned(old,c"task"),c"terminate"); pump(0.05)
+ zoom_to(1.7)
+ check(wait_for_ink(p) && engine()!=old && engine()!=0 && get(c"toast")==0,c"a lost engine is replaced and the page is drawn")
+ check(pages()==3 && letters_now(page_at(2)) && length(page_text(page_at(2)))>20,c"and the new one knows the same file")
+ pin(p,c"hurt",0)
+ run(8,0); go(0)
+}
+// Links lead to pages of this document or to the web, and to nothing else.
+priv fn check_links() needs { Mac } {
+ let p = page_at(0)
+ let _ = letters_now(p)
+ raise(c"rehearsing",true)
+ for (way,out) in [(c"https://example.org/",true),(c"mailto:someone@example.org",true),(c"file:///System/Applications/Calculator.app",false),(c"tel:123",false),(c"javascript:alert(1)",false)] {
+  keep(c"wayOut",0)
+  let a = mark_make(5,[box(20.0,20.0,60.0,20.0)],0,0)
+  pin(a,c"way",ns(way))
+  follow(a)
+  check((get(c"wayOut")!=0)==out,c"only the web and mail are ways out of a document")
+  toast_hide()
+ }
+ raise(c"rehearsing",false); keep(c"wayOut",0)
+ let a = mark_make(5,[box(20.0,20.0,60.0,20.0)],0,0)
+ let target = page_at(2)
+ pin(a,c"aim",number(2)); pin(a,c"aimY",scalar(1.0e9))
+ set(pinned(p,c"links"),c"addObject:",a)
+ let r = part_of(p,box(20.0,20.0,60.0,20.0))
+ let q = Point{x:r.x+r.w/2.0,y:r.y+r.h/2.0}
+ check(under_point(q).link==a && same(ns(cursor_at(q)),c"pointingHandCursor"),c"a link shows the hand")
+ follow(a); check(here()==2,c"a link goes to its page")
+ edit(MOVE,target,number(0)); pump(); follow(a); check(here()==0 && page_at(0)==target,c"also after the page has moved")
+ edit(REMOVE,target,0); pump(); follow(a); check(get(c"toast")!=0,c"and says so when the page is gone")
+ run(29,0); pump(); run(29,0); pump()
+ set(pinned(p,c"links"),c"removeObjectIdenticalTo:",a)
+ check(!yes(win(),c"isDocumentEdited") && page_at(2)==target,c"and nothing is left to save")
+ go(0)
+}
+// The printer gets every page once. Here a file stands in for it.
+priv fn check_print(folder:u64) needs { Mac } {
+ let op = print_job()
+ let url = msg(folder,c"URLByAppendingPathComponent:",ns(c"printed.pdf"))
+ let info = msg(op,c"printInfo")
+ set(info,c"setJobDisposition:",ns(c"NSPrintSaveJob"))
+ set(msg(info,c"dictionary"),c"setObject:forKey:",url,ns(c"NSJobSavingURL"))
+ set(op,c"setShowsPrintPanel:",0)
+ set(op,c"setShowsProgressPanel:",0)
+ check(yes(op,c"runOperation"),c"a document can be printed")
+ let h = engine_take()
+ let facts = engine_open(h,msg(url,c"path"),0)
+ check(word_of(facts,0)==0 && word_of(facts,4)==pages(),c"every page once")
+ engine_back(h)
 }
 priv fn check_files() needs { Mac } {
  let files = msg(Mac.cls(c"NSFileManager"),c"defaultManager")
@@ -545,27 +673,40 @@ priv fn check_files() needs { Mac } {
  let original_bytes = msg(data,c"dataWithContentsOfURL:",sample())
  let d = doc()
  let p = page_at(0)
- let words_of_last = msg(msg(page_at(2),c"string"),c"copy")
+ let words_of_last = page_text(page_at(2))
  // Everything at once, then a copy, then a fresh reader for the copy.
  edit(TURN,page_at(1),number(90)); pump()
  find_words(c"Light gives"); mark(1); pump()
  find_words(c"Light gives"); note_new(); set(get(c"noteText"),c"setString:",ns(c"Façade, 1912")); note_close(true); pump()
  edit(MOVE,page_at(2),number(0)); pump()
  let url = msg(folder,c"URLByAppendingPathComponent:",ns(c"copy.pdf"))
- check(write_copy(d,url),c"a copy can be written")
- let again = auto(msg(alloc(c"PDFDocument"),c"initWithURL:",url))
- check(msg(again,c"pageCount")==3,c"the copy opens with every page")
- check(same_words(msg(again,c"pageAtIndex:",0),words_of_last),c"in the new order")
- check(msg(msg(again,c"pageAtIndex:",2),c"rotation")==90,c"with the turned page turned")
- let marks = msg(msg(again,c"pageAtIndex:",1),c"annotations")
+ check(write_copy(0,url),c"a copy can be written")
+ let single_page = msg(folder,c"URLByAppendingPathComponent:",ns(c"page.pdf"))
+ check(write_copy(page_at(1),single_page),c"and so can one page")
+ // An engine that has never heard of the original reads both.
+ let h = engine_take()
+ let one_facts = engine_open(h,msg(single_page,c"path"),0)
+ check(word_of(one_facts,0)==0 && word_of(one_facts,4)==1,c"one page is one page")
+ let again = doc_make(h,engine_open(h,msg(url,c"path"),0),url,0)
+ keep(c"heldDoc",d)
+ keep(c"doc",again)
+ check(pages()==3,c"the copy opens with every page")
+ check(same_words(page_at(0),words_of_last),c"in the new order")
+ check(turn_of(page_at(2))==90,c"with the turned page turned")
  let note_found = false
  let mark_found = false
+ let _ = letters_now(page_at(1))
+ let marks = pinned(page_at(1),c"marks")
  for i in 0..count(marks) {
   let a = item(marks,i)
-  if mark_kind(a)==4 && same(msg(a,c"contents"),c"Façade, 1912") { note_found=true }
-  if mark_kind(a)==1 { let r = Mac.rect(a,Mac.sel(c"bounds"),0); mark_found=r.w>20.0 && r.h>4.0 }
+  if mark_kind(a)==NOTE && same(pinned(a,c"words"),c"Façade, 1912") { note_found=true }
+  if mark_kind(a)==1 { let r = mark_box(a); mark_found=r.w>20.0 && r.h>4.0 && count_of(pinned(a,c"rgb"))==MARKER }
  }
  check(note_found && mark_found,c"and with its note and its mark")
+ keep(c"doc",d)
+ keep(c"heldDoc",0)
+ engine_back(h)
+ check_print(folder)
  check(yes(original_bytes,c"isEqualToData:",msg(data,c"dataWithContentsOfURL:",sample())),c"the original file is untouched, byte for byte")
  // The opened file is refused as the place for a copy, whatever path leads to it.
  let link = msg(folder,c"URLByAppendingPathComponent:",ns(c"link.pdf"))
@@ -580,16 +721,14 @@ priv fn check_files() needs { Mac } {
  check(get(c"scrim")==0 && !raised(c"asking"),c"an answered question is gone")
  // Undo in the order things were done leaves the document as it was opened.
  for _ in 0..4u64 { run(29,0); pump() }
- check(!yes(win(),c"isDocumentEdited") && page_at(0)==p && marks_on(p)==0 && msg(page_at(1),c"rotation")==0,c"four undos later nothing has changed")
+ check(!yes(win(),c"isDocumentEdited") && page_at(0)==p && marks_on(p)==0 && turn_of(page_at(1))==0,c"four undos later nothing has changed")
  // Files that cannot be opened leave the open one alone.
  let broken = msg(folder,c"URLByAppendingPathComponent:",ns(c"broken.pdf"))
  set(ns(c"This is not a PDF."),c"writeToURL:atomically:encoding:error:",broken,1,4)
  queue(stroke(36)); check(!show(broken) && doc()==d,c"a broken file leaves the open document alone")
  let locked = msg(folder,c"URLByAppendingPathComponent:",ns(c"locked.pdf"))
- let secrets = msg(Mac.cls(c"NSMutableDictionary"),c"dictionary")
- set(secrets,c"setObject:forKey:",ns(c"tern"),ns(c"PDFDocumentUserPasswordOption"))
- set(secrets,c"setObject:forKey:",ns(c"owner"),ns(c"PDFDocumentOwnerPasswordOption"))
- check(yes(d,c"writeToURL:withOptions:",locked,secrets),c"a locked file can be made for this check")
+ let small = auto(msg(alloc(c"NSData"),c"initWithBase64EncodedString:options:",ns(LOCKED)))
+ check(yes(small,c"writeToURL:atomically:",locked,1),c"a locked file can be made for this check")
  queue(stroke(53)); check(!show(locked) && doc()==d && get(c"typed")==0,c"Escape leaves a locked file locked")
  for k in [c"n",c"o"] { queue(stroke(0,0,k)) }
  queue(stroke(36,0,c"\r"))
@@ -686,6 +825,8 @@ priv fn verify() needs { Mac } {
  check_icon()
  check_shape()
  check_layouts()
+ check_paper()
+ check_links()
  check_seams()
  check_keys()
  check_pointer()

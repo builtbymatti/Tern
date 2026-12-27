@@ -1,0 +1,222 @@
+namespace engine
+// Locked files. RC4 and AES in the ways the standard security handler uses them, for reading only.
+// Not a general crypto library, and nothing here is meant to keep a secret.
+enum Cipher { Plain, Rc4, Aes }
+struct Lock { on:bool, key:Vec<u8>, text:Cipher, stream:Cipher, five:bool, meta:bool }
+fn no_lock() -> Lock { Lock{on:false,key:[],text:.Plain,stream:.Plain,five:false,meta:true} }
+fn rc4(key:[u8],d:[u8]) -> Vec<u8> {
+ let s = Vec.from_fn<u8>(256) { i => i.to_u8() }
+ let out = d.to_vec()
+ if key.is_empty() { return out }
+ let j:u64 = 0
+ for i in 0u64..256 { j=(j+s[i].to_u64()+key[i%key.len()].to_u64())&255; let t = s[i]; s[i]=s[j]; s[j]=t }
+ let a:u64 = 0
+ let b:u64 = 0
+ for k in 0..out.len() {
+  a=(a+1)&255
+  b=(b+s[a].to_u64())&255
+  let t = s[a]
+  s[a]=s[b]
+  s[b]=t
+  out[k]=out[k]^s[(s[a].to_u64()+s[b].to_u64())&255]
+ }
+ out
+}
+struct Aes { round:Vec<u8>, n:u64, box:Vec<u8>, inv:Vec<u8> }
+fn dbl(x:u8) -> u8 { let v = x.to_u32()<<1; (if v>255 { v^0x11b } else { v }).to_u8() }
+fn gmul(a:u8,b:u8) -> u8 { let r:u8 = 0; let x = a; let y = b; for _ in 0u64..8 { if y&1==1 { r=r^x }; x=dbl(x); y=y>>1 }; r }
+fn aes_of(key:[u8]) -> Aes {
+ // The substitution box, worked out instead of typed in.
+ let box = Vec.filled<u8>(256,0)
+ let inv = Vec.filled<u8>(256,0)
+ let p:u8 = 1
+ let q:u8 = 1
+ for _ in 0u64..255 {
+  p=p^dbl(p)
+  q=q^q<<1
+  q=q^q<<2
+  q=q^q<<4
+  if q&128!=0 { q=q^9 }
+  let r = q.to_u32()
+  let x = r^(r<<1|r>>7)&255^(r<<2|r>>6)&255^(r<<3|r>>5)&255^(r<<4|r>>4)&255^0x63
+  box[p.to_u64()]=x.to_u8()
+  inv[x.to_u64()]=p
+ }
+ box[0]=0x63
+ inv[0x63]=0
+ let nk = key.len()/4
+ let n = nk+6
+ let w = key.to_vec()
+ let rcon:u8 = 1
+ for i in nk..4*(n+1) {
+  let t:[u8;4] = [w[i*4-4],w[i*4-3],w[i*4-2],w[i*4-1]]
+  if i%nk==0 { t=[box[t[1].to_u64()]^rcon,box[t[2].to_u64()],box[t[3].to_u64()],box[t[0].to_u64()]]; rcon=dbl(rcon) }
+  else if nk>6 && i%nk==4 { t=[box[t[0].to_u64()],box[t[1].to_u64()],box[t[2].to_u64()],box[t[3].to_u64()]] }
+  for k in 0u64..4 { let v = w[(i-nk)*4+k]^t[k]; w.push(v) }
+ }
+ Aes{round:move w,n:n,box:move box,inv:move inv}
+}
+// One table per position joins the inverse box and the inverse column mix, so a block is a few dozen look-ups.
+fn mix_table(a:Aes) -> Vec<u32> {
+ let t = Vec.filled<u32>(1024,0)
+ for i in 0u64..256 {
+  let s = a.inv[i]
+  let v = gmul(s,14).to_u32()|gmul(s,9).to_u32()<<8|gmul(s,13).to_u32()<<16|gmul(s,11).to_u32()<<24
+  for k in 0u64..4 { t[k*256+i]=std.u32.rotate_left(v,(k*8).to_u32()) }
+ }
+ t
+}
+fn unmix(w:u32,box:[u8],t:[u32]) -> u32 { t[box[(w&255).to_u64()].to_u64()]^t[256+box[(w>>8&255).to_u64()].to_u64()]^t[512+box[(w>>16&255).to_u64()].to_u64()]^t[768+box[(w>>24).to_u64()].to_u64()] }
+fn word(d:[u8],i:u64) -> u32 { at(d,i).to_u32()|at(d,i+1).to_u32()<<8|at(d,i+2).to_u32()<<16|at(d,i+3).to_u32()<<24 }
+fn aes_open(key:[u8],iv:[u8],d:[u8],pad:bool) -> Vec<u8> {
+ if key.len()!=16 && key.len()!=32 { return d.to_vec() }
+ let a = aes_of(key)
+ let t = mix_table(a)
+ let keys:Vec<u32> = []
+ for r in 0..=a.n { for c in 0u64..4 { let w = word(a.round,r*16+c*4); keys.push(if r==0 || r==a.n { w } else { unmix(w,a.box,t) }) } }
+ let out = Vec.with_capacity_u8(d.len()+16)
+ let last:[u32;4] = [word(iv,0),word(iv,4),word(iv,8),word(iv,12)]
+ for b in 0..d.len()/16 {
+  let o = b*16
+  let c:[u32;4] = [word(d,o),word(d,o+4),word(d,o+8),word(d,o+12)]
+  let s:[u32;4] = [c[0]^keys[a.n*4],c[1]^keys[a.n*4+1],c[2]^keys[a.n*4+2],c[3]^keys[a.n*4+3]]
+  let r = a.n-1
+  while r>0 {
+   let u = s
+   for i in 0u64..4 { s[i]=t[(u[i]&255).to_u64()]^t[256+(u[(i+3)&3]>>8&255).to_u64()]^t[512+(u[(i+2)&3]>>16&255).to_u64()]^t[768+(u[(i+1)&3]>>24).to_u64()]^keys[r*4+i] }
+   r-=1
+  }
+  let u = s
+  for i in 0u64..4 {
+   let v = a.inv[(u[i]&255).to_u64()].to_u32()|a.inv[(u[(i+3)&3]>>8&255).to_u64()].to_u32()<<8|a.inv[(u[(i+2)&3]>>16&255).to_u64()].to_u32()<<16|a.inv[(u[(i+1)&3]>>24).to_u64()].to_u32()<<24
+   let w = v^keys[i]^last[i]
+   out.push_u32_le(w)
+  }
+  last=c
+ }
+ if pad && !out.is_empty() { let p = out[out.len()-1].to_u64(); if p>0 && p<=16 && p<=out.len() { let n = out.len()-p; out.truncate(n) } }
+ out
+}
+// Only the last revision needs AES the other way round, for its hash.
+fn aes_shut(key:[u8],iv:[u8],d:[u8]) -> Vec<u8> {
+ let a = aes_of(key)
+ let out = Vec.with_capacity_u8(d.len())
+ let s = iv.to_vec()
+ for b in 0..d.len()/16 {
+  for i in 0u64..16 { s[i]=s[i]^d[b*16+i]^a.round[i] }
+  for r in 1..=a.n {
+   let u = Vec.filled<u8>(16,0)
+   for i in 0u64..16 { u[i]=a.box[s[(i+(i&3)*4)&15].to_u64()] }
+   if r<a.n { for c in 0u64..4 {
+    let x = u[c*4]
+    let y = u[c*4+1]
+    let z = u[c*4+2]
+    let w = u[c*4+3]
+    let e = x^y^z^w
+    u[c*4]=x^e^dbl(x^y)
+    u[c*4+1]=y^e^dbl(y^z)
+    u[c*4+2]=z^e^dbl(z^w)
+    u[c*4+3]=w^e^dbl(w^x)
+   } }
+   for i in 0u64..16 { s[i]=u[i]^a.round[r*16+i] }
+  }
+  out.push_bytes(s)
+ }
+ out
+}
+const PAD:[u8;32] = [0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]
+fn text_bytes(o:Obj) -> Vec<u8> { if o is .Text(b) { b.clone() } else { [] } }
+fn padded(p:[u8]) -> Vec<u8> { let v = cut(p,0,32).to_vec(); let n = v.len(); v.push_bytes(PAD[0..32-n]); v }
+struct Terms { r:u64, v:u64, len:u64, o:Vec<u8>, u:Vec<u8>, oe:Vec<u8>, ue:Vec<u8>, p:u32, id:Vec<u8>, meta:bool }
+fn key_from(t:Terms,pass:[u8]) -> Vec<u8> {
+ let m = padded(pass)
+ m.push_bytes(cut(t.o,0,32))
+ m.push_u32_le(t.p)
+ m.push_bytes(t.id)
+ if t.r>=4 && !t.meta { m.push_u32_le(0xffffffff) }
+ let h = std.crypto.md5(m).to_vec()
+ if t.r>=3 { for _ in 0u64..50 { h=std.crypto.md5(cut(h,0,t.len)).to_vec() } }
+ cut(h,0,t.len).to_vec()
+}
+fn opens(t:Terms,key:[u8]) -> bool {
+ if t.r<3 { return same(rc4(key,PAD),cut(t.u,0,32)) }
+ let m = PAD.to_vec()
+ m.push_bytes(t.id)
+ let h = std.crypto.md5(m).to_vec()
+ for i in 0u64..20 { let k:Vec<u8> = []; for c in key { k.push(c^i.to_u8()) }; h=rc4(k,h) }
+ same(h,cut(t.u,0,16))
+}
+fn as_owner(t:Terms,pass:[u8]) -> Vec<u8> {
+ let h = std.crypto.md5(padded(pass)).to_vec()
+ if t.r>=3 { for _ in 0u64..50 { h=std.crypto.md5(h).to_vec() } }
+ let key = cut(h,0,t.len).to_vec()
+ let u = cut(t.o,0,32).to_vec()
+ if t.r<3 { return rc4(key,u) }
+ for i in 0u64..20 { let k:Vec<u8> = []; for c in key { k.push(c^(19-i).to_u8()) }; u=rc4(k,u) }
+ u
+}
+fn hash_five(t:Terms,pass:[u8],salt:[u8],more:[u8]) -> Vec<u8> {
+ let m = pass.to_vec()
+ m.push_bytes(salt)
+ m.push_bytes(more)
+ let k = std.crypto.sha256(m).to_vec()
+ if t.r<6 { return k }
+ let i:u64 = 0
+ while i<4096 {
+  let one = pass.to_vec()
+  one.push_bytes(k)
+  one.push_bytes(more)
+  let all = Vec.with_capacity_u8(one.len()*64)
+  for _ in 0u64..64 { all.push_bytes(one) }
+  let e = aes_shut(cut(k,0,16),cut(k,16,16),all)
+  let sum:u64 = 0
+  for c in cut(e,0,16) { sum+=c.to_u64() }
+  k=if sum%3==0 { std.crypto.sha256(e).to_vec() } else if sum%3==1 { std.crypto.sha384(e).to_vec() } else { std.crypto.sha512(e).to_vec() }
+  i+=1
+  if i>=64 && at(e,e.len()-1).to_u64()+32<=i { break }
+ }
+ cut(k,0,32).to_vec()
+}
+// The file key for a password and whether it is the owner's, or nothing when it is the wrong one. The empty password
+// is tried first by everybody.
+fn unlock(t:Terms,pass:[u8]) -> Option<(Vec<u8>,bool)> {
+ if t.v>=5 {
+  let p = cut(pass,0,127)
+  if t.u.len()<48 || t.o.len()<48 { return .None }
+  let u = cut(t.u,0,48)
+  if !pass.is_empty() { if same(hash_five(t,p,cut(t.o,32,8),u),cut(t.o,0,32)) { return .Some((aes_open(hash_five(t,p,cut(t.o,40,8),u),"",cut(t.oe,0,32),false),true)) } }
+  if same(hash_five(t,p,cut(t.u,32,8),""),cut(t.u,0,32)) { return .Some((aes_open(hash_five(t,p,cut(t.u,40,8),""),"",cut(t.ue,0,32),false),false)) }
+  return .None
+ }
+ if !pass.is_empty() { let k2 = key_from(t,as_owner(t,pass)); if opens(t,k2) { return .Some((move k2,true)) } }
+ let k = key_from(t,pass)
+ if opens(t,k) { return .Some((move k,false)) }
+ .None
+}
+fn unlocked(l:Lock,c:Cipher,d:[u8],num:u32,gen:u32) -> Vec<u8> {
+ if c is .Plain { return d.to_vec() }
+ if l.five { return aes_open(l.key,cut(d,0,16),cut(d,16,d.len()),true) }
+ let m = l.key.clone()
+ m.push((num&255).to_u8())
+ m.push((num>>8&255).to_u8())
+ m.push((num>>16&255).to_u8())
+ m.push((gen&255).to_u8())
+ m.push((gen>>8&255).to_u8())
+ if c is .Aes { m.push_bytes("sAlT") }
+ let h = std.crypto.md5(m).to_vec()
+ let k = cut(h,0,l.key.len()+5)
+ if c is .Aes { aes_open(k,cut(d,0,16),cut(d,16,d.len()),true) } else { rc4(k,d) }
+}
+test "rc4 and aes against their published vectors" {
+ let want:Vec<u8> = [0xBB,0xF3,0x16,0xE8,0xD9,0x40,0xAF,0x0A,0xD3]
+ assert rc4("Key","Plaintext").eq(want)
+ let key = Vec.from_fn<u8>(16) { i => i.to_u8() }
+ let long = Vec.from_fn<u8>(32) { i => i.to_u8() }
+ let plain = Vec.from_fn<u8>(16) { i => (i*17).to_u8() }
+ let zero = Vec.filled<u8>(16,0)
+ let c:Vec<u8> = [0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a]
+ let c2:Vec<u8> = [0x8e,0xa2,0xb7,0xca,0x51,0x67,0x45,0xbf,0xea,0xfc,0x49,0x90,0x4b,0x49,0x60,0x89]
+ assert aes_shut(key,zero,plain).eq(c)
+ assert aes_open(key,zero,c,false).eq(plain)
+ assert aes_open(long,zero,c2,false).eq(plain)
+}

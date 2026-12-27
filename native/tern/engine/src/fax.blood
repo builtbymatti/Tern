@@ -1,0 +1,136 @@
+namespace engine
+// Fax pictures: groups 3 and 4 (ITU-T T.4 and T.6). Every entry is a code, its length and the run it stands for.
+const RUNS_WHITE:[u32;104] = [3506176,483329,475138,540675,737284,802821,933894,999431,1265672,1331209,479242,544779,548876,221197,3432462,3497999,2777104,2842641,2584594,815123,552980,1536021,225302,290839,2650136,2846745,1273882,2387995,1601564,163869,229406,1736735,1802272,1212449,1277986,1343523,1409060,1474597,1540134,2654247,2719784,2785321,2850858,2916395,2981932,294957,360494,688175,753712,5406769,5472306,5537843,5603380,2392117,2457654,5799991,5865528,5931065,5996602,4882491,4948028,3309629,3375166,3440703,1790016,1200256,1532096,3633408,3572032,3637632,6586816,6652416,6849088,6783616,13406912,13472512,13800256,13865856,13931456,13997056,14062656,14128256,14193856,14259456,14325056,14390656,9999808,10065408,10131008,1599104,10196672,571136,833344,898944,1230784,1296384,1361984,1427584,1493184,1558784,1886528,1952128,2017728,2083328]
+const RUNS_BLACK:[u32;104] = [3645440,143361,204802,139267,208900,212997,147462,217095,352264,286729,290826,356363,487436,294925,491534,1609743,1548304,1613841,565266,6795283,6860820,7122965,3649558,2666519,1552408,1617945,13287450,13352987,13418524,13484061,6864926,6930463,6996000,7061537,13811746,13877283,13942820,14008357,14073894,14139431,7127080,7192617,14336042,14401579,5554220,5619757,5685294,5750831,6602800,6668337,5423154,5488691,2408500,3653685,3719222,2605111,2670648,5816377,5881914,2867259,2932796,5947453,6733886,6799423,1024064,13156480,13222080,6013184,3391808,3457408,3523008,7131648,7197248,4903552,4969152,5034752,5100352,7525248,7590848,7656448,7722048,7787648,7853248,5428480,5494080,5559680,5625280,5953024,6018624,6608512,6674112,571136,833344,898944,1230784,1296384,1361984,1427584,1493184,1558784,1886528,1952128,2017728,2083328]
+struct Fax { k:i64, eol:bool, align:bool, cols:u64, rows:u64, block:bool, black1:bool }
+// Thirteen bits in, length and run out.
+fn runs_of(l:[u32]) -> Vec<u16> {
+ let t = Vec.filled<u16>(8192,0)
+ for e in l { let len = e>>12&15; let code = e>>16; let from = (code<<(13-len)).to_u64(); for i in from..from+(1u64<<(13-len).to_u64()) { t[i]=(e&0xffff).to_u16() } }
+ t
+}
+@inline fn peek(d:[u8],p:u64,n:u32) -> u32 {
+ let i = p/8
+ let v = at(d,i).to_u32()<<24|at(d,i+1).to_u32()<<16|at(d,i+2).to_u32()<<8|at(d,i+3).to_u32()
+ v<<(p%8).to_u32()>>(32-n)
+}
+fn run_of(d:[u8],mut p:u64,t:Vec<u16>) -> i64 {
+ let sum:i64 = 0
+ while true {
+  let e = t[peek(d,p,13).to_u64()].to_u32()
+  if e>>12==0 { return -1 }
+  p+=(e>>12).to_u64()
+  let r = (e&4095).to_i64()
+  sum+=r
+  if r<64 { return sum }
+ }
+ sum
+}
+// One bit a pixel, black is 1. Returns the rows and where the reading ended.
+fn unfax(d:[u8],o:Fax) -> (Vec<u8>,u64,u64) {
+ let out:Vec<u8> = []
+ let cols = o.cols.to_i64()
+ let row = (o.cols+7)/8
+ if o.cols==0 || o.cols>200_000 { return (out,0,0) }
+ let white = runs_of(RUNS_WHITE)
+ let black = runs_of(RUNS_BLACK)
+ let p:u64 = 0
+ let end = d.len()*8
+ let past:Vec<i64> = [cols,cols,cols]
+ let rows:u64 = 0
+ let bad:u64 = 0
+ while p<end && (o.rows==0 || rows<o.rows) && rows<100_000 {
+  // Marks for the end of a line come with any number of zeros before them.
+  let marks:u64 = 0
+  let flat = o.k==0
+  while true {
+   let q = p
+   if o.k>=0 { let z = p; while z<end && peek(d,z,12)==0 { z+=1 }; if z-p<64 || z<end { if peek(d,z,12)==1 && z<end { q=z } } }
+   if peek(d,q,12)!=1 || q>=end { break }
+   p=q+12
+   marks+=1
+   if o.k>0 { flat=peek(d,p,1)==1; p+=1 }
+   if marks>=(if o.k<0 { 2 } else { 6 }) { return (out,rows,p) }
+  }
+  if o.align && marks==0 { p=(p+7)/8*8 }
+  if o.k>0 && marks==0 { flat=peek(d,p,1)==1; p+=1 }
+  if p>=end { break }
+  let now:Vec<i64> = []
+  let a:i64 = 0
+  let dark = false
+  let ok = true
+  if flat && o.k>=0 {
+   while a<cols { let r = run_of(d,mut p,if dark { black } else { white }); if r<0 { ok=false; break }; a=std.num.min(a+r,cols); now.push(a); dark=!dark }
+  } else {
+   let b:u64 = 0
+   let first = true
+   while a<cols {
+    // The next change above, right of here and of the other colour.
+    while b>0 && past[b-1]>a { b-=1 }
+    let low = if first { -1 } else { a }
+    while b<past.len() && past[b]<cols && (past[b]<=low || (b%2==1)!=dark) { b+=1 }
+    let b1 = if b<past.len() { past[b] } else { cols }
+    let b2 = if b+1<past.len() { past[b+1] } else { cols }
+    let c = peek(d,p,7)
+    if c>=64 { p+=1; a=b1; now.push(a); dark=!dark }
+    else if c>>4==3 { p+=3; a=std.num.min(b1+1,cols); now.push(a); dark=!dark }
+    else if c>>4==2 { p+=3; a=std.num.max(b1-1,a); now.push(a); dark=!dark }
+    else if c>>4==1 {
+     p+=3
+     let r1 = run_of(d,mut p,if dark { black } else { white })
+     let r2 = if r1<0 { r1 } else { run_of(d,mut p,if dark { white } else { black }) }
+     if r2<0 { ok=false; break }
+     a=std.num.min(a+r1,cols)
+     now.push(a)
+     a=std.num.min(a+r2,cols)
+     now.push(a)
+    }
+    else if c>>3==1 { p+=4; a=b2 }
+    else if c>>1==3 { p+=6; a=std.num.min(b1+2,cols); now.push(a); dark=!dark }
+    else if c>>1==2 { p+=6; a=std.num.max(b1-2,a); now.push(a); dark=!dark }
+    else if c==3 { p+=7; a=std.num.min(b1+3,cols); now.push(a); dark=!dark }
+    else if c==2 { p+=7; a=std.num.max(b1-3,a); now.push(a); dark=!dark }
+    else { ok=false; break }
+    first=false
+   }
+  }
+  if !ok {
+   bad+=1
+   if o.k<0 || bad>64 { if o.k<0 && peek(d,p,12)==1 { p+=24 }; break }
+   // Look for the next line.
+   while p<end && peek(d,p,12)!=1 { p+=1 }
+   if p>=end { break }
+  }
+  now.push(cols)
+  now.push(cols)
+  now.push(cols)
+  let o0 = out.len()
+  out.resize_u8(o0+row,0)
+  let i:u64 = 0
+  while i+1<now.len() { let x0 = now[i]; let x1 = now[i+1]; if x0>=cols { break }; if x1>x0 { darken(mut out,o0,x0.to_u64(),x1.to_u64()) }; i+=2 }
+  past=now
+  rows+=1
+ }
+ if o.k<0 && peek(d,p,24)==0x1001 { p+=24 }
+ (out,rows,p)
+}
+fn darken(mut out:Vec<u8>,o:u64,x0:u64,x1:u64) {
+ let i = x0/8
+ let j = (x1-1)/8
+ let a = 0xffu32>>(x0%8).to_u32()
+ let b = 0xffu32<<(7-(x1-1)%8).to_u32()&255
+ if i==j { out[o+i]|=(a&b).to_u8(); return }
+ out[o+i]|=a.to_u8()
+ for k in i+1..j { out[o+k]=255 }
+ out[o+j]|=b.to_u8()
+}
+test "fax rows" {
+ // Two rows of eight: the first with three black pixels in the middle, the second the same again.
+ // horizontal, white 3, black 3, then straight down to the end of the row; row two: straight down three times.
+ // 001 1000 10 1 | 1 1 1
+ let d:[u8;2] = [0b00110001,0b01111000]
+ let (o,_,_) = unfax(d,Fax{k:-1,eol:false,align:false,cols:8,rows:2,block:false,black1:false})
+ assert o.len()==2
+ assert o[0]==0b00011100
+ assert o[1]==0b00011100
+}

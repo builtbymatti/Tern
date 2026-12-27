@@ -110,7 +110,7 @@ priv fn key_down(e:u64) -> bool needs { Mac } {
   else if finding() { find_close(true) }
   else if raised(c"marking") { marker(false) }
   else if on!=0 { focus(0) }
-  else { set_hidden(c"selection",true); if doc()!=0 { set(pdf(),c"clearSelection") } }
+  else { set_hidden(c"selection",true); if doc()!=0 { chosen_drop() } }
   if msg(win(),c"firstResponder")==win() { focus(0) }
   return true
  }
@@ -120,16 +120,19 @@ priv fn key_down(e:u64) -> bool needs { Mac } {
  if writing { return false }
  if on!=0 && (code==36 || code==76 || code==49) { press(on); run(msg(on,c"tag"),on); return true }
  if doc()==0 { return false }
- // Reading keys. Space and the page keys move by a screen, the arrows by a page, Home and End to the ends.
+ // Reading keys. Space and the page keys move by a screen, the arrows across by a page, up and down by a few
+ // lines, Home and End to the ends.
  let r = bounds_of(root())
  let leap = (r.h-TOP-FOOT)*0.9
- let single = pref(c"Layout")!=0
- let back = std.num.max(here(),1)-1
- let next = std.num.min(here()+1,pages()-1)
+ let wide:u64 = if pref(c"Layout")==2 { 2 } else { 1 }
+ let back = std.num.max(here(),wide)-wide
+ let next = std.num.min(here()+wide,pages()-1)
  match code {
-  49 => { let up = flags&SHIFT!=0; if single { go(if up { back } else { next }) } else { roll(if up { -leap } else { leap }) } }
-  121 => { if single { go(next) } else { roll(leap) } }
-  116 => { if single { go(back) } else { roll(-leap) } }
+  49 => stride(flags&SHIFT!=0,leap),
+  121 => stride(false,leap),
+  116 => stride(true,leap),
+  125 => stride(false,48.0),
+  126 => stride(true,48.0),
   124 => go(next),
   123 => go(back),
   115 => go(0),
@@ -137,6 +140,16 @@ priv fn key_down(e:u64) -> bool needs { Mac } {
   _ => { return false }
  }
  true
+}
+// Onward by so many points. With one page on the desk, its end is followed by the next page.
+priv fn stride(up:bool,by:f64) needs { Mac } {
+ if single() && !can_roll(up) { let i = here(); if up { if i>0 { go(i-1); scroll_to(paper_height()); refresh() } } else { go(i+1) }; return }
+ roll(if up { -by } else { by })
+}
+priv fn can_roll(up:bool) -> bool needs { Mac } {
+ let d = depth()
+ let room = bounds_of(clip()).h-TOP-FOOT
+ if paper_height()<=room { false } else if up { d>0.5 } else { d<paper_height()-room-0.5 }
 }
 // Return, Escape, Tab and the arrows inside Tern's own fields.
 priv fn typed_command(field:u64,s:u64) -> bool needs { Mac } {

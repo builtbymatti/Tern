@@ -1,0 +1,748 @@
+namespace engine
+// Draws a tape into pixels. The picture is cut into bands of rows, each drawn on its own, so nothing is shared and
+// nothing waits. Shapes add up signed areas in a row of numbers; walking along the row turns them into coverage.
+// Pixels are red, green, blue, alpha from the lowest byte up, already multiplied by alpha.
+// Eight pixels share one mark that says whether an edge has been there.
+const CELL:u64 = 8
+struct Band { w:u64, h:u64, acc:Vec<f32>, hot:Vec<u64>, words:u64, top:u64, low:u64, cov:Vec<u32>, line:Vec<u32>, spare:Vec<Vec<u32>>, ax:f32, ay:f32, sx:f32, sy:f32 }
+fn Band.new(w:u64,h:u64) -> Band { let words = w/(CELL*64)+1; Band{w:w,h:h,acc:Vec.filled<f32>((w+18)*h,0.0),hot:Vec.filled<u64>(words*h,0),words:words,top:h,low:0,cov:Vec.filled<u32>(w+18,0),line:Vec.filled<u32>(w+1,0),spare:[],ax:0.0,ay:0.0,sx:0.0,sy:0.0} }
+@inline fn Band.touch(mut b:Band,y:u64,x:u64,x2:u64) { let i = x/CELL; let j = x2/CELL; let r = y*b.words; b.hot[r+i/64]|=1u64<<(i%64); for k in i+1..=j { b.hot[r+k/64]|=1u64<<(k%64) } }
+fn Band.to(mut b:Band,x:f32,y:f32) { let ax = b.ax; let ay = b.ay; b.edge(ax,ay,x,y); b.ax=x; b.ay=y }
+fn Band.start(mut b:Band,x:f32,y:f32) { b.close(); b.ax=x; b.ay=y; b.sx=x; b.sy=y }
+fn Band.close(mut b:Band) { if b.ax!=b.sx || b.ay!=b.sy { let x = b.sx; let y = b.sy; b.to(x,y) } }
+// One edge. What lies left of the picture still counts, as if it stood on the first column; what lies right of it does not.
+fn Band.edge(mut b:Band,ax:f32,ay:f32,bx:f32,by:f32) {
+ let hh = b.h.to_f32()
+ if ay==by || (ay<=0.0 && by<=0.0) || (ay>=hh && by>=hh) { return }
+ let wide = b.w.to_f32()
+ if ax>=wide && bx>=wide { return }
+ if ax<=0.0 && bx<=0.0 { b.steep(0.0,ay,0.0,by); return }
+ if (ax<0.0)!=(bx<0.0) { let y = ay+(by-ay)*(0.0-ax)/(bx-ax); if ax<0.0 { b.steep(0.0,ay,0.0,y); b.edge(0.0,y,bx,by) } else { b.edge(ax,ay,0.0,y); b.steep(0.0,y,0.0,by) }; return }
+ if (ax>wide)!=(bx>wide) { let y = ay+(by-ay)*(wide-ax)/(bx-ax); if ax>wide { b.steep(wide,y,bx,by) } else { b.steep(ax,ay,wide,y) }; return }
+ b.steep(ax,ay,bx,by)
+}
+@inline fn Band.slim(mut b:Band,y:u64,l:f32,r:f32,d:f32,wide:f32) {
+ let li = l.to_u64()
+ let lf = li.to_f32()
+ if r>lf+1.0 { b.across(y,l,std.f32.min(r,wide),d); return }
+ let q = y*(b.w+18)+li
+ let m = d*(0.5*(l+r)-lf)
+ b.acc[q]+=d-m
+ b.acc[q+1]+=m
+ let c0 = li/CELL
+ let c1 = (li+1)/CELL
+ let h = y*b.words
+ b.hot[h+c0/64]|=1u64<<(c0%64)
+ if c1!=c0 { b.hot[h+c1/64]|=1u64<<(c1%64) }
+}
+fn Band.steep(mut b:Band,ax:f32,ay:f32,bx:f32,by:f32) {
+ if ay==by { return }
+ let down = ay<by
+ let dir:f32 = if down { 1.0 } else { -1.0 }
+ let x0 = if down { ax } else { bx }
+ let y0 = if down { ay } else { by }
+ let x1 = if down { bx } else { ax }
+ let y1 = if down { by } else { ay }
+ let hh = b.h.to_f32()
+ if y1<=0.0 || y0>=hh { return }
+ let slope = (x1-x0)/(y1-y0)
+ let x = if y0<0.0 { x0-y0*slope } else { x0 }
+ let top = std.f32.max(y0,0.0)
+ let end = std.f32.min(y1,hh)
+ let y = top.to_u64()
+ let last = std.f32.ceil(end).to_u64()
+ if y<b.top { b.top=y }
+ if last>b.low { b.low=last }
+ let wide = b.w.to_f32()
+ // Well inside the picture nothing has to be held back, and thin or steep edges touch two pixels a row.
+ if std.f32.min(x0,x1)>=0.0 && std.f32.max(x0,x1)<wide-1.0 {
+  // Whole rows in the middle all take the same step.
+  let left:f32 = if slope<0.0 { slope } else { 0.0 }
+  let right:f32 = if slope<0.0 { 0.0 } else { slope }
+  while y<last {
+   let yf = y.to_f32()
+   if yf>=top && yf+1.0<=end {
+    let stop = end.to_u64()
+    while y<stop { b.slim(y,std.f32.max(x+left,0.0),x+right,dir,wide); x+=slope; y+=1 }
+    continue
+   }
+   let dy = std.f32.min(yf+1.0,end)-std.f32.max(yf,top)
+   let next = x+slope*dy
+   b.slim(y,std.f32.max(std.f32.min(x,next),0.0),std.f32.max(x,next),dy*dir,wide)
+   x=next
+   y+=1
+  }
+  return
+ }
+ while y<last {
+  let yf = y.to_f32()
+  let dy = std.f32.min(yf+1.0,end)-std.f32.max(yf,top)
+  let next = x+slope*dy
+  let d = dy*dir
+  let l = std.f32.clamp(std.f32.min(x,next),0.0,wide)
+  let r = std.f32.clamp(std.f32.max(x,next),0.0,wide)
+  b.across(y,l,r,d)
+  x=next
+  y+=1
+ }
+}
+// The share of one row that an edge from l to r takes, all pixels from there on being covered by d.
+fn Band.across(mut b:Band,y:u64,l:f32,r:f32,d:f32) {
+ let row = y*(b.w+18)
+ let lf = std.f32.floor(l)
+ let li = lf.to_u64()
+ let rc = std.f32.ceil(r)
+ let ri = rc.to_u64()
+ if ri<=li+1 {
+  let m = 0.5*(l+r)-lf
+  b.acc[row+li]+=d-d*m
+  b.acc[row+li+1]+=d*m
+  b.touch(y,li,li+1)
+ } else {
+  let k = 1.0/(r-l)
+  let f = l-lf
+  let a0 = 0.5*k*(1.0-f)*(1.0-f)
+  let g2 = r-rc+1.0
+  let am = 0.5*k*g2*g2
+  b.acc[row+li]+=d*a0
+  if ri==li+2 { b.acc[row+li+1]+=d*(1.0-a0-am) } else {
+   let a1 = k*(1.5-f)
+   b.acc[row+li+1]+=d*(a1-a0)
+   for i in li+2..ri-1 { b.acc[row+i]+=d*k }
+   let a2 = a1+(ri-li-3).to_f32()*k
+   b.acc[row+ri-1]+=d*(1.0-a2-am)
+  }
+  b.acc[row+ri]+=d*am
+  b.touch(y,li,ri)
+ }
+}
+// A tenth of a pixel is as far as a curve may stray from its straight pieces.
+const STRAY:f32 = 0.12
+fn Band.quad(mut b:Band,cx:f32,cy:f32,x:f32,y:f32) {
+ let ax = b.ax
+ let ay = b.ay
+ let dx = ax-2.0*cx+x
+ let dy = ay-2.0*cy+y
+ let n = std.f32.clamp(std.f32.ceil(std.f32.sqrt(0.25*std.f32.sqrt(dx*dx+dy*dy)/STRAY)),1.0,64.0)
+ let k = n.to_u64()
+ let h = 1.0/n
+ for i in 1..k { let t = i.to_f32()*h; let s = 1.0-t; b.to(s*s*ax+2.0*s*t*cx+t*t*x,s*s*ay+2.0*s*t*cy+t*t*y) }
+ b.to(x,y)
+}
+fn pieces(ax:f32,ay:f32,bx:f32,by:f32,cx:f32,cy:f32,x:f32,y:f32) -> f32 {
+ let d1 = std.f32.max(std.f32.abs(ax-2.0*bx+cx),std.f32.abs(bx-2.0*cx+x))
+ let d2 = std.f32.max(std.f32.abs(ay-2.0*by+cy),std.f32.abs(by-2.0*cy+y))
+ std.f32.clamp(std.f32.ceil(std.f32.sqrt(0.75*std.f32.sqrt(d1*d1+d2*d2)/STRAY)),1.0,128.0)
+}
+fn Band.curve(mut b:Band,bx:f32,by:f32,cx:f32,cy:f32,x:f32,y:f32) {
+ let ax = b.ax
+ let ay = b.ay
+ let n = pieces(ax,ay,bx,by,cx,cy,x,y)
+ let k = n.to_u64()
+ let h = 1.0/n
+ for i in 1..k { let t = i.to_f32()*h; let s = 1.0-t; let p = s*s*s; let q = 3.0*s*s*t; let r = 3.0*s*t*t; let u = t*t*t; b.to(p*ax+q*bx+r*cx+u*x,p*ay+q*by+r*cy+u*y) }
+ b.to(x,y)
+}
+@derive(Copy)
+struct Lens { a:f32, b:f32, c:f32, d:f32, e:f32, f:f32 }
+fn lens(m:Mat) -> Lens { Lens{a:m.a.to_f32(),b:m.b.to_f32(),c:m.c.to_f32(),d:m.d.to_f32(),e:m.e.to_f32(),f:m.f.to_f32()} }
+@inline fn lx(m:Lens,x:f32,y:f32) -> f32 { m.a*x+m.c*y+m.e }
+@inline fn ly(m:Lens,x:f32,y:f32) -> f32 { m.b*x+m.d*y+m.f }
+fn Band.trace(mut b:Band,verbs:[u8],pts:[f32],v0:u64,v1:u64,p0:u64,m:Lens) {
+ let p = p0
+ for i in v0..v1 {
+  let k = verbs[i]
+  if k==LINE { b.to(lx(m,pts[p],pts[p+1]),ly(m,pts[p],pts[p+1])); p+=2 }
+  else if k==CURVE { b.curve(lx(m,pts[p],pts[p+1]),ly(m,pts[p],pts[p+1]),lx(m,pts[p+2],pts[p+3]),ly(m,pts[p+2],pts[p+3]),lx(m,pts[p+4],pts[p+5]),ly(m,pts[p+4],pts[p+5])); p+=6 }
+  else if k==MOVE { b.start(lx(m,pts[p],pts[p+1]),ly(m,pts[p],pts[p+1])); p+=2 }
+  else if k==QUAD { b.quad(lx(m,pts[p],pts[p+1]),ly(m,pts[p],pts[p+1]),lx(m,pts[p+2],pts[p+3]),ly(m,pts[p+2],pts[p+3])); p+=4 }
+  else { b.close() }
+ }
+}
+fn Band.fresh(mut b:Band) { b.ax=0.0; b.ay=0.0; b.sx=0.0; b.sy=0.0 }
+fn seen_by(a:Area,h:u64) -> bool { a.y1>0.0 && a.y0<h.to_f32() }
+fn Band.way(mut b:Band,t:Tape,w:Way,m:Mat) {
+ let l = lens(m)
+ b.fresh()
+ if w.c1>w.c0 {
+  for i in w.c0.to_u64()..w.c1.to_u64() {
+   let c = t.bits[i]
+   if !seen_by(moved(c.box,m),b.h) { continue }
+   b.ax=lx(l,c.sx,c.sy)
+   b.ay=ly(l,c.sx,c.sy)
+   b.sx=lx(l,c.mx,c.my)
+   b.sy=ly(l,c.mx,c.my)
+   b.trace(t.verbs,t.pts,c.v0.to_u64(),c.v1.to_u64(),c.p0.to_u64(),l)
+   // A ring left open at the end of a stretch is closed by the stretch that has its last point.
+   if c.v1==w.v1 || t.verbs[c.v1.to_u64()]==MOVE { b.close() }
+  }
+  return
+ }
+ b.trace(t.verbs,t.pts,w.v0.to_u64(),w.v1.to_u64(),w.p0.to_u64(),l)
+ b.close()
+}
+// How far a letter swells: a share of its size, up to three tenths of a pixel on every side.
+const SWELL:f32 = 0.005825
+fn Band.letter(mut b:Band,f:Font,o:Form,m:Lens) {
+ let size = std.f32.sqrt(std.f32.abs(m.a*m.d-m.b*m.c))
+ let k = std.f32.min(SWELL,0.3/std.f32.max(size,0.001))
+ let p = o.p0.to_u64()
+ b.fresh()
+ for i in o.v0.to_u64()..o.v1.to_u64() {
+  let v = f.verbs[i]
+  if v==CLOSE { b.close(); continue }
+  let x = f.pts[p]+f.off[p]*k
+  let y = f.pts[p+1]+f.off[p+1]*k
+  let ax = lx(m,x,y)
+  let ay = ly(m,x,y)
+  if v==LINE { b.to(ax,ay); p+=2 }
+  else if v==MOVE { b.start(ax,ay); p+=2 }
+  else {
+   let x2 = f.pts[p+2]+f.off[p+2]*k
+   let y2 = f.pts[p+3]+f.off[p+3]*k
+   if v==QUAD { b.quad(ax,ay,lx(m,x2,y2),ly(m,x2,y2)); p+=4 }
+   else { let x3 = f.pts[p+4]+f.off[p+4]*k; let y3 = f.pts[p+5]+f.off[p+5]*k; b.curve(ax,ay,lx(m,x2,y2),ly(m,x2,y2),lx(m,x3,y3),ly(m,x3,y3)); p+=6 }
+  }
+ }
+ b.close()
+}
+fn Band.letters(mut b:Band,shelf:Shelf,t:Tape,u0:u64,u1:u64,m:Mat,box:Frame) {
+ for i in u0..u1 {
+  let u = t.uses[i]
+  let q = Lens{a:(m.a*u.a.to_f64()+m.c*u.b.to_f64()).to_f32(),b:(m.b*u.a.to_f64()+m.d*u.b.to_f64()).to_f32(),c:(m.a*u.c.to_f64()+m.c*u.d.to_f64()).to_f32(),d:(m.b*u.c.to_f64()+m.d*u.d.to_f64()).to_f32(),e:px(m,u.e.to_f64(),u.f.to_f64()).to_f32(),f:py(m,u.e.to_f64(),u.f.to_f64()).to_f32()}
+  // A line of letters stands on whole pixels, as everywhere on the Mac: every line is equally sharp.
+  if std.f32.abs(q.b)<0.0001 { q.f=std.f32.floor(q.f+0.5) } else if std.f32.abs(q.a)<0.0001 { q.e=std.f32.floor(q.e+0.5) }
+  let fo = shelf.fonts[u.font.to_u64()].forms[u.form.to_u64()]
+  let bx = fo.box
+  // The box of the letter against the rows and columns that are drawn.
+  let y0 = q.f+std.f32.min(q.b*bx.x0,q.b*bx.x1)+std.f32.min(q.d*bx.y0,q.d*bx.y1)
+  let y1 = q.f+std.f32.max(q.b*bx.x0,q.b*bx.x1)+std.f32.max(q.d*bx.y0,q.d*bx.y1)
+  if y1<=box.y0.to_f32() || y0>=box.y1.to_f32() { continue }
+  let x0 = q.e+std.f32.min(q.a*bx.x0,q.a*bx.x1)+std.f32.min(q.c*bx.y0,q.c*bx.y1)
+  let x1 = q.e+std.f32.max(q.a*bx.x0,q.a*bx.x1)+std.f32.max(q.c*bx.y0,q.c*bx.y1)
+  if x1<=box.x0.to_f32() || x0>=box.x1.to_f32() { continue }
+  b.letter(shelf.fonts[u.font.to_u64()],fo,q)
+ }
+}
+// Strokes. Offsets are taken in the space of the pen, where it is round, and brought to the pixels by its matrix.
+@derive(Copy)
+struct Dip { x:f32, y:f32 }
+struct Quill { m:Lens, inv:Lens, hw:f32, sign:f32, cap:u8, join:u8, miter:f32, arc:f32 }
+fn quill(n:Nib,m:Mat) -> Quill {
+ let l = times(mat(n.a.to_f64(),n.b.to_f64(),n.c.to_f64(),n.d.to_f64(),0.0,0.0),mat(m.a,m.b,m.c,m.d,0.0,0.0))
+ let k = area(l)
+ if std.f64.abs(k)<1e-9 { l=mat(1.0,0.0,0.0,1.0,0.0,0.0); k=1.0 }
+ let g2 = std.f64.sqrt(std.f64.abs(k))
+ // A line of no width is drawn as thin as the screen can.
+ let hw = std.f64.max(n.wide.to_f64()*0.5,0.5/g2*(if n.wide==0.0 { 1.0 } else { 0.0 }))
+ let r = std.f64.max(hw*g2,0.01)
+ Quill{m:lens(l),inv:lens(undo(l)),hw:hw.to_f32(),sign:if k<0.0 { -1.0 } else { 1.0 },cap:n.cap,join:n.join,miter:n.miter,arc:std.f64.clamp(2.0*std.f64.acos(std.f64.max(1.0-0.12/r,0.0)),0.1,1.2).to_f32()}
+}
+// Unit direction in pen space from a to b, or nothing.
+fn heading(q:Quill,a:Dip,b:Dip) -> Dip { let x = b.x-a.x; let y = b.y-a.y; let u = q.inv.a*x+q.inv.c*y; let v = q.inv.b*x+q.inv.d*y; let l = std.f32.sqrt(u*u+v*v); if l>0.0 { Dip{x:u/l,y:v/l} } else { Dip{x:0.0,y:0.0} } }
+fn off(q:Quill,p:Dip,nx:f32,ny:f32) -> Dip { let x = nx*q.hw; let y = ny*q.hw; Dip{x:p.x+q.m.a*x+q.m.c*y,y:p.y+q.m.b*x+q.m.d*y} }
+fn Band.arc(mut b:Band,q:Quill,p:Dip,a:f32,by:f32) {
+ let n = std.f32.max(std.f32.ceil(std.f32.abs(by)/q.arc),1.0)
+ for i in 1..n.to_u64() { let t = (a+by*i.to_f32()/n).to_f64(); let e = off(q,p,t.cos().to_f32(),t.sin().to_f32()); b.to(e.x,e.y) }
+}
+fn Band.bend(mut b:Band,q:Quill,p:Dip,d0:Dip,d1:Dip) {
+ // On the left of the way: from the offset of d0 to the offset of d1.
+ let to = off(q,p,0.0-d1.y,d1.x)
+ let cross = d0.x*d1.y-d0.y*d1.x
+ let dot = d0.x*d1.x+d0.y*d1.y
+ if cross>0.0 || (cross==0.0 && dot>0.0) {
+  // The inner side goes by the corner itself, so that the winding stays right.
+  if cross>0.0001 { b.to(p.x,p.y) }
+  b.to(to.x,to.y)
+  return
+ }
+ if q.join==1 { let a = std.f64.atan2(d0.x.to_f64(),(0.0-d0.y).to_f64()).to_f32(); let by = std.f64.atan2(cross.to_f64(),dot.to_f64()).to_f32(); b.arc(q,p,a,if by>0.0 { 0.0-by } else { by }) }
+ else if q.join==0 {
+  let half = 0.5*(1.0+dot)
+  if half>0.0 && 1.0/std.f32.sqrt(half)<=q.miter { let s = 1.0/(1.0+dot); let e = off(q,p,(0.0-d0.y-d1.y)*s,(d0.x+d1.x)*s); b.to(e.x,e.y) }
+ }
+ b.to(to.x,to.y)
+}
+fn Band.cap(mut b:Band,q:Quill,p:Dip,d:Dip) {
+ // From the left side round the end to the right side.
+ if q.cap==1 { let a = std.f64.atan2(d.x.to_f64(),(0.0-d.y).to_f64()).to_f32(); b.arc(q,p,a,-3.14159265) }
+ else if q.cap==2 { let e = off(q,p,0.0-d.y+d.x,d.x+d.y); let f = off(q,p,d.y+d.x,0.0-d.x+d.y); b.to(e.x,e.y); b.to(f.x,f.y) }
+ let r = off(q,p,d.y,0.0-d.x)
+ b.to(r.x,r.y)
+}
+fn Band.rope(mut b:Band,q:Quill,p:Vec<Dip>,shut:bool) {
+ let pts:Vec<Dip> = []
+ for x in p { let n = pts.len(); if n==0 || std.f32.abs(pts[n-1].x-x.x)+std.f32.abs(pts[n-1].y-x.y)>0.0005 { pts.push(x) } }
+ if shut { while pts.len()>1 && std.f32.abs(pts[0].x-pts[pts.len()-1].x)+std.f32.abs(pts[0].y-pts[pts.len()-1].y)<=0.0005 { let k = pts.len()-1; pts.truncate(k) } }
+ let n = pts.len()
+ if n==0 { return }
+ if n==1 {
+  if q.cap==0 && !shut { return }
+  if q.cap==0 { return }
+  let d = Dip{x:1.0,y:0.0}
+  let s = off(q,pts[0],0.0,1.0)
+  b.start(s.x,s.y)
+  b.cap(q,pts[0],d)
+  b.cap(q,pts[0],Dip{x:-1.0,y:0.0})
+  b.close()
+  return
+ }
+ let dirs:Vec<Dip> = []
+ for i in 0..(if shut { n } else { n-1 }) { dirs.push(heading(q,pts[i],pts[(i+1)%n])) }
+ let m = dirs.len()
+ if shut && n>2 {
+  let s = off(q,pts[0],0.0-dirs[0].y,dirs[0].x)
+  b.start(s.x,s.y)
+  for i in 1..=n { let k = i%n; let e = off(q,pts[k],0.0-dirs[i-1].y,dirs[i-1].x); b.to(e.x,e.y); b.bend(q,pts[k],dirs[i-1],dirs[k]) }
+  b.close()
+  let r0 = Dip{x:0.0-dirs[m-1].x,y:0.0-dirs[m-1].y}
+  let s2 = off(q,pts[0],0.0-r0.y,r0.x)
+  b.start(s2.x,s2.y)
+  let i = n
+  while i>0 { i-=1; let d = Dip{x:0.0-dirs[i].x,y:0.0-dirs[i].y}; let nd = dirs[(i+n-1)%n]; let e = off(q,pts[i],0.0-d.y,d.x); b.to(e.x,e.y); b.bend(q,pts[i],d,Dip{x:0.0-nd.x,y:0.0-nd.y}) }
+  b.close()
+  return
+ }
+ let s = off(q,pts[0],0.0-dirs[0].y,dirs[0].x)
+ b.start(s.x,s.y)
+ for i in 1..n { let e = off(q,pts[i],0.0-dirs[i-1].y,dirs[i-1].x); b.to(e.x,e.y); if i<n-1 { b.bend(q,pts[i],dirs[i-1],dirs[i]) } }
+ b.cap(q,pts[n-1],dirs[m-1])
+ let i = n-1
+ while i>0 { i-=1; let d = Dip{x:0.0-dirs[i].x,y:0.0-dirs[i].y}; let e = off(q,pts[i],0.0-d.y,d.x); b.to(e.x,e.y); if i>0 { b.bend(q,pts[i],d,Dip{x:0.0-dirs[i-1].x,y:0.0-dirs[i-1].y}) } }
+ b.cap(q,pts[0],Dip{x:0.0-dirs[0].x,y:0.0-dirs[0].y})
+ b.close()
+}
+fn Band.dashed(mut b:Band,q:Quill,p:Vec<Dip>,shut:bool,dash:[f32],phase:f32) {
+ if dash.is_empty() { b.rope(q,p,shut); return }
+ let sum:f32 = 0.0
+ for d in dash { sum+=d }
+ let pts = p.clone()
+ if shut && !pts.is_empty() { let f = pts[0]; pts.push(f) }
+ let at0 = phase-std.f32.floor(phase/sum)*sum
+ let k:u64 = 0
+ while at0>=dash[k] && (at0>0.0 || dash[k]==0.0) { at0-=dash[k]; k=(k+1)%dash.len(); if at0<=0.0 && dash[k]>0.0 { break } }
+ let left = dash[k]-at0
+ let on = k%2==0
+ let run:Vec<Dip> = []
+ if on && !pts.is_empty() { run.push(pts[0]) }
+ let count:u64 = 0
+ for i in 1..std.num.max(pts.len(),1) {
+  let a = pts[i-1]
+  let c = pts[i]
+  let x = c.x-a.x
+  let y = c.y-a.y
+  let u = q.inv.a*x+q.inv.c*y
+  let v = q.inv.b*x+q.inv.d*y
+  let len = std.f32.sqrt(u*u+v*v)
+  let done:f32 = 0.0
+  while len-done>left {
+   done+=left
+   let t = done/len
+   let e = Dip{x:a.x+x*t,y:a.y+y*t}
+   if on { run.push(e); b.rope(q,run,false); run.clear() } else { run.clear(); run.push(e) }
+   on=!on
+   k=(k+1)%dash.len()
+   left=dash[k]
+   count+=1
+   if count>200_000 { return }
+  }
+  left-=len-done
+  if on { run.push(c) }
+ }
+ if on && run.len()>1 { b.rope(q,run,false) }
+}
+fn Band.stroke(mut b:Band,t:Tape,w:Way,n:Nib,m:Mat) {
+ let q = quill(n,m)
+ let l = lens(m)
+ let dash = t.dashes.view_of()[n.d0.to_u64()..n.d1.to_u64()]
+ let reach = (n.wide.to_f64()*std.f64.max(std.f64.hypot(q.m.a.to_f64(),q.m.b.to_f64()),std.f64.hypot(q.m.c.to_f64(),q.m.d.to_f64()))*0.5*std.f64.max(n.miter.to_f64(),1.5)).to_f32()+1.0
+ let run:Vec<Dip> = []
+ let p = w.p0.to_u64()
+ let i = w.v0.to_u64()
+ let end = w.v1.to_u64()
+ let first = Dip{x:0.0,y:0.0}
+ let second = first
+ let cur = first
+ let torn = false
+ let hh = b.h.to_f32()
+ while i<=end {
+  let k = if i<end { t.verbs[i] } else { MOVE }
+  if k==MOVE || k==CLOSE {
+   if !run.is_empty() {
+    // A ring that was let go in part is finished as a line, one piece past its beginning, so that the corner there is whole.
+    if torn && k==CLOSE { run.push(first); run.push(second) }
+    if in_sight(run,reach,hh) { b.dashed(q,run,k==CLOSE && !torn,dash,n.phase) }
+    run.clear()
+   }
+   torn=false
+   if i>=end { break }
+   if k==MOVE { cur=Dip{x:lx(l,t.pts[p],t.pts[p+1]),y:ly(l,t.pts[p],t.pts[p+1])}; first=cur; p+=2 } else { cur=first }
+   let nx = if i+1<end { t.verbs[i+1] } else { MOVE }
+   if nx!=MOVE && (k==MOVE || nx!=CLOSE) { run.push(cur) }
+   second=cur
+   i+=1
+   continue
+  }
+  let e = cur
+  if k==LINE {
+   e=Dip{x:lx(l,t.pts[p],t.pts[p+1]),y:ly(l,t.pts[p],t.pts[p+1])}
+   p+=2
+   // What is out of sight on one side is let go piece by piece; with dashes it still has to be counted.
+   if dash.is_empty() && run.len()>8 && ((cur.y+reach<0.0 && e.y+reach<0.0) || (cur.y-reach>hh && e.y-reach>hh)) {
+    if in_sight(run,reach,hh) { b.rope(q,run,false) }
+    run.clear()
+    torn=true
+   }
+   run.push(e)
+  } else {
+   let c1 = Dip{x:lx(l,t.pts[p],t.pts[p+1]),y:ly(l,t.pts[p],t.pts[p+1])}
+   let c2 = Dip{x:lx(l,t.pts[p+2],t.pts[p+3]),y:ly(l,t.pts[p+2],t.pts[p+3])}
+   e=c2
+   let a = c1
+   let d = c1
+   if k==CURVE { e=Dip{x:lx(l,t.pts[p+4],t.pts[p+5]),y:ly(l,t.pts[p+4],t.pts[p+5])}; d=c2; p+=6 }
+   else { a=Dip{x:cur.x+(c1.x-cur.x)*0.6666667,y:cur.y+(c1.y-cur.y)*0.6666667}; d=Dip{x:e.x+(c1.x-e.x)*0.6666667,y:e.y+(c1.y-e.y)*0.6666667}; p+=4 }
+   // A curve that stays on one side of the band is let go as a whole.
+   let free = dash.is_empty()
+   if free && ((cur.y<0.0-reach && a.y<0.0-reach && d.y<0.0-reach && e.y<0.0-reach) || (cur.y>hh+reach && a.y>hh+reach && d.y>hh+reach && e.y>hh+reach)) {
+    if run.len()>1 { b.rope(q,run,false) }
+    run.clear()
+    run.push(e)
+    torn=true
+    if second.x==first.x && second.y==first.y { second=Dip{x:cur.x+(a.x-cur.x)*0.01,y:cur.y+(a.y-cur.y)*0.01} }
+    cur=e
+    i+=1
+    continue
+   }
+   let n2 = std.f32.min(pieces(cur.x,cur.y,a.x,a.y,d.x,d.y,e.x,e.y)*std.f32.max(1.0,std.f32.min(std.f32.sqrt(reach)*0.5,3.0)),200.0)
+   let kk = std.f32.ceil(n2).to_u64()
+   for j in 1..=kk { let u = j.to_f32()/kk.to_f32(); let s = 1.0-u; let g0 = s*s*s; let g1 = 3.0*s*s*u; let g2 = 3.0*s*u*u; let g3 = u*u*u; let z = Dip{x:g0*cur.x+g1*a.x+g2*d.x+g3*e.x,y:g0*cur.y+g1*a.y+g2*d.y+g3*e.y}; if free { let n9 = run.len(); if n9>0 && ((run[n9-1].y<0.0-reach && z.y<0.0-reach) || (run[n9-1].y>hh+reach && z.y>hh+reach)) { if n9>1 { b.rope(q,run,false) }; run.clear(); torn=true } }; run.push(z); if second.x==first.x && second.y==first.y { second=z } }
+  }
+  if second.x==first.x && second.y==first.y { second=e }
+  cur=e
+  i+=1
+ }
+}
+fn in_sight(p:Vec<Dip>,reach:f32,h:f32) -> bool {
+ let lo:f32 = 1.0e9
+ let hi:f32 = -1.0e9
+ for d in p { lo=std.f32.min(lo,d.y); hi=std.f32.max(hi,d.y) }
+ hi+reach>=0.0 && lo-reach<=h
+}
+// Pixels
+@inline fn dim(x:u32,k:u32) -> u32 { ((x&0xff00ff)*k+0x800080)>>8&0xff00ff|((x>>8&0xff00ff)*k+0x800080)&0xff00ff00 }
+@inline fn over(d:u32,s:u32) -> u32 { let a = s>>24; std.u32.wrapping_add(s,dim(d,256-(a+(a>>7)))) }
+@inline fn wide_of(c:f32) -> u32 { (c*256.0+0.5).to_u32() }
+@derive(Copy)
+struct Frame { x0:u64, y0:u64, x1:u64, y1:u64 }
+fn frame(a:Area,w:u64,h:u64) -> Frame {
+ let fx = w.to_f32()
+ let fy = h.to_f32()
+ Frame{x0:std.f32.clamp(std.f32.floor(a.x0+0.01),0.0,fx).to_u64(),y0:std.f32.clamp(std.f32.floor(a.y0+0.01),0.0,fy).to_u64(),x1:std.f32.clamp(std.f32.ceil(a.x1-0.01),0.0,fx).to_u64(),y1:std.f32.clamp(std.f32.ceil(a.y1-0.01),0.0,fy).to_u64()}
+}
+fn none(f:Frame) -> bool { f.x1<=f.x0 || f.y1<=f.y0 }
+// A piece of the band with a coverage of its own: from a clip, or from a soft mask.
+struct Mask { id:u32, f:Frame, v:Vec<u8> }
+fn mask_at(m:Mask,x:u64,y:u64) -> u32 { if x<m.f.x0 || x>=m.f.x1 || y<m.f.y0 || y>=m.f.y1 { 0 } else { m.v[(y-m.f.y0)*(m.f.x1-m.f.x0)+x-m.f.x0].to_u32() } }
+@inline fn full(sum:f32,even:bool) -> f32 { if even { let h = sum*0.5; std.f32.abs(sum-2.0*std.f32.floor(h+0.5)) } else { std.f32.min(std.f32.abs(sum),1.0) } }
+// Turns one row of areas into coverage from 0 to 256 between x0 and x1, and leaves the row empty.
+fn Band.cover_row(mut b:Band,y:u64,even:bool,f:Frame) -> bool {
+ let row = y*(b.w+18)
+ let sum:f32 = 0.0
+ let block:u64 = 0
+ let blocks = b.w/CELL+1
+ let any = false
+ let hr = y*b.words
+ while block<blocks {
+  let word2 = b.hot[hr+block/64]>>(block%64)
+  if word2&1==0 {
+   let run = if word2==0 { 64-block%64 } else { std.u64.trailing_zeros(word2) }
+   let to = std.num.min(block+run,blocks)
+   let k = wide_of(full(sum,even))
+   if k>0 { any=true }
+   let e = std.num.min(to*CELL,b.w)
+   for i in std.num.min(block*CELL,b.w)..e { b.cov[i]=k }
+   block=to
+   continue
+  }
+  let from = block*CELL
+  for i in from..from+CELL { let p = row+i; sum+=b.acc[p]; b.acc[p]=0.0; b.cov[i]=wide_of(full(sum,even)) }
+  any=true
+  block+=1
+ }
+ for i in 0..b.words { b.hot[hr+i]=0 }
+ let _ = f
+ any
+}
+fn Band.wipe(mut b:Band,y:u64) {
+ let row = y*(b.w+18)
+ let hr = y*b.words
+ for i in 0..b.words { let w2 = b.hot[hr+i]; while w2!=0 { let k = std.u64.trailing_zeros(w2); w2&=w2-1; let from = row+(i*64+k)*CELL; for j in from..from+CELL { b.acc[j]=0.0 } }; b.hot[hr+i]=0 }
+}
+fn Band.rest(mut b:Band) { b.top=b.h; b.low=0 }
+@inline fn flood(mut d:[u32],a:u64,b:u64,c:u32) { for i in a..b { d[i]=c } }
+fn stretch(mut dst:[u32],a:u64,e:u64,color:u32,s:u32,inv:u32,whole:bool) {
+ if e<=a { return }
+ if whole { flood(mut dst,a,e,color) } else { for i in a..e { dst[i]=std.u32.wrapping_add(s,dim(dst[i],inv)) } }
+}
+// The commonest case by far: one colour, no mask, no blending.
+fn Band.flat(mut b:Band,mut dst:[u32],f:Frame,color:u32,alpha:f32,even:bool) {
+ let full_a = alpha>=0.999 && color>>24==255
+ let y0 = b.top
+ let y1 = b.low
+ for y in y0..y1 {
+  if y<f.y0 || y>=f.y1 { b.wipe(y); continue }
+  let row = y*(b.w+18)
+  let out = y*b.w
+  let hr = y*b.words
+  // Coverage changes only where an edge has left something. In between, one colour and one weight will do.
+  let sum:f32 = 0.0
+  let k:u32 = 0
+  let s:u32 = 0
+  let inv:u32 = 256
+  let done:u64 = 0
+  for i in 0..b.words {
+   let bits = b.hot[hr+i]
+   if bits==0 { continue }
+   b.hot[hr+i]=0
+   while bits!=0 {
+    let from = (i*64+std.u64.trailing_zeros(bits))*CELL
+    bits&=bits-1
+    if k>0 && from>done { stretch(mut dst,out+std.num.max(done,f.x0),out+std.num.min(from,f.x1),color,s,inv,k==256 && full_a) }
+    let cells = b.acc.slice_mut(row+from,row+from+CELL)
+    let inside = from>=f.x0 && from+CELL<=f.x1
+    for j in 0u64..CELL {
+     let v = cells[j]
+     if v!=0.0 {
+      sum+=v
+      cells[j]=0.0
+      k=wide_of(full(sum,even)*alpha)
+      s=dim(color,k)
+      inv=256-((s>>24)+(s>>31))
+     }
+     if k>0 && (inside || (from+j>=f.x0 && from+j<f.x1)) { dst[out+from+j]=if k==256 && full_a { color } else { std.u32.wrapping_add(s,dim(dst[out+from+j],inv)) } }
+    }
+    done=from+CELL
+   }
+  }
+  if k>0 { stretch(mut dst,out+std.num.max(done,f.x0),out+f.x1,color,s,inv,k==256 && full_a) }
+ }
+ b.rest()
+}
+// Everything else: a row of coverage, thinned by masks, and a row of colours.
+struct Look { alpha:f32, blend:u8, even:bool }
+fn Band.fancy(mut b:Band,mut dst:[u32],f:Frame,src:Src,look:Look,masks:Vec<Mask>,clip:u64,veil:u64) {
+ let y0 = b.top
+ let y1 = b.low
+ for y in y0..y1 {
+  if y<f.y0 || y>=f.y1 { b.wipe(y); continue }
+  if !b.cover_row(y,look.even,f) { continue }
+  b.mix_row(mut dst,y,f,src,look,masks,clip,veil)
+ }
+ b.rest()
+}
+const NONE64:u64 = 0xffffffff
+fn Band.mix_row(mut b:Band,mut dst:[u32],y:u64,f:Frame,src:Src,look:Look,masks:Vec<Mask>,clip:u64,veil:u64) {
+ for id in [clip,veil] { if id!=NONE64 { let m = masks[id]; for x in f.x0..f.x1 { if b.cov[x]>0 { let v = mask_at(m,x,y); b.cov[x]=b.cov[x]*(v+(v>>7))>>8 } } } }
+ let x0 = f.x0
+ let x1 = f.x1
+ while x0<x1 && b.cov[x0]==0 { x0+=1 }
+ while x1>x0 && b.cov[x1-1]==0 { x1-=1 }
+ if x1<=x0 { return }
+ fetch(src,x0,x1,y,mut b.line)
+ let ka = wide_of(look.alpha)
+ let out = y*b.w
+ for x in x0..x1 {
+  let k = b.cov[x]*ka>>8
+  if k==0 { continue }
+  let s = if k==256 { b.line[x] } else { dim(b.line[x],k) }
+  if s>>24==0 { continue }
+  dst[out+x]=if look.blend==0 { over(dst[out+x],s) } else { blend(dst[out+x],s,look.blend) }
+ }
+}
+fn part(c:u32,sh:u32) -> f32 { (c>>sh&255).to_f32()/255.0 }
+fn tone(r:f32,g2:f32,b:f32) -> f32 { 0.3*r+0.59*g2+0.11*b }
+fn clip_tone(c:[f32;3]) -> [f32;3] {
+ let l = tone(c[0],c[1],c[2])
+ let n = std.f32.min(c[0],std.f32.min(c[1],c[2]))
+ let x = std.f32.max(c[0],std.f32.max(c[1],c[2]))
+ let r = c
+ if n<0.0 { for i in 0u64..3 { r[i]=l+(r[i]-l)*l/(l-n) } }
+ if x>1.0 { for i in 0u64..3 { r[i]=l+(r[i]-l)*(1.0-l)/(x-l) } }
+ r
+}
+fn with_tone(c:[f32;3],l:f32) -> [f32;3] { let d = l-tone(c[0],c[1],c[2]); clip_tone([c[0]+d,c[1]+d,c[2]+d]) }
+fn sat(c:[f32;3]) -> f32 { std.f32.max(c[0],std.f32.max(c[1],c[2]))-std.f32.min(c[0],std.f32.min(c[1],c[2])) }
+fn with_sat(c:[f32;3],s:f32) -> [f32;3] { let n = std.f32.min(c[0],std.f32.min(c[1],c[2])); let d = sat(c); if d<=0.0 { [0.0,0.0,0.0] } else { [(c[0]-n)*s/d,(c[1]-n)*s/d,(c[2]-n)*s/d] } }
+fn blend_one(mode:u8,b:f32,s:f32) -> f32 {
+ if mode==1 { b*s } else if mode==2 { b+s-b*s } else if mode==3 { blend_one(8,s,b) } else if mode==4 { std.f32.min(b,s) } else if mode==5 { std.f32.max(b,s) }
+ else if mode==6 { if b==0.0 { 0.0 } else if s>=1.0 { 1.0 } else { std.f32.min(1.0,b/(1.0-s)) } }
+ else if mode==7 { if b>=1.0 { 1.0 } else if s<=0.0 { 0.0 } else { 1.0-std.f32.min(1.0,(1.0-b)/s) } }
+ else if mode==8 { if s<=0.5 { b*2.0*s } else { let t = 2.0*s-1.0; b+t-b*t } }
+ else if mode==9 { if s<=0.5 { b-(1.0-2.0*s)*b*(1.0-b) } else { let d = if b<=0.25 { ((16.0*b-12.0)*b+4.0)*b } else { std.f32.sqrt(b) }; b+(2.0*s-1.0)*(d-b) } }
+ else if mode==10 { std.f32.abs(b-s) } else if mode==11 { b+s-2.0*b*s } else { s }
+}
+fn blend(d:u32,s:u32,mode:u8) -> u32 {
+ let sa = part(s,24)
+ let da = part(d,24)
+ if da==0.0 { return s }
+ let cs:[f32;3] = [part(s,0)/sa,part(s,8)/sa,part(s,16)/sa]
+ let cb:[f32;3] = [part(d,0)/da,part(d,8)/da,part(d,16)/da]
+ let m:[f32;3] = if mode<12 { [blend_one(mode,cb[0],cs[0]),blend_one(mode,cb[1],cs[1]),blend_one(mode,cb[2],cs[2])] }
+  else if mode==12 { with_tone(with_sat(cs,sat(cb)),tone(cb[0],cb[1],cb[2])) } else if mode==13 { with_tone(with_sat(cb,sat(cs)),tone(cb[0],cb[1],cb[2])) }
+  else if mode==14 { with_tone(cs,tone(cb[0],cb[1],cb[2])) } else { with_tone(cb,tone(cs[0],cs[1],cs[2])) }
+ let out:u32 = 0
+ for i in 0u64..3 { let v = (1.0-sa)*da*cb[i]+sa*((1.0-da)*cs[i]+da*m[i]); out|=(std.f32.clamp(v,0.0,1.0)*255.0+0.5).to_u32()<<(i*8).to_u32() }
+ out|(std.f32.clamp(sa+da-sa*da,0.0,1.0)*255.0+0.5).to_u32()<<24
+}
+// Where colours come from when it is not one colour.
+enum Src { Flat{c:u32}, Sheet2{px:Vec<u32>, w:u64}, Image{c:view Cast, m:Mat, soft:bool, tint:u32, plain:bool}, Ramp{s:view Shade, m:Mat}, Cell{px:Vec<u32>, w:u64, h:u64, m:Mat, x0:f64, y0:f64, dx:f64, dy:f64} }
+fn wrap(v:f64,s:f64) -> f64 { let q = v/s; (q-q.floor()) }
+fn fetch(src:Src,x0:u64,x1:u64,y:u64,mut out:Vec<u32>) {
+ match src {
+  .Flat(c) => { for x in x0..x1 { out[x]=c } },
+  .Sheet2{px:p,w} => { let r = y*w; for x in x0..x1 { out[x]=p[r+x] } },
+  .Cell{px:p,w,h,m,x0:ox,y0:oy,dx,dy} => {
+   for x in x0..x1 {
+    let u = px(m,x.to_f64()+0.5,y.to_f64()+0.5)
+    let v = py(m,x.to_f64()+0.5,y.to_f64()+0.5)
+    let a = std.num.min((wrap(u-ox,dx)*w.to_f64()).to_u64(),w-1)
+    let b = std.num.min((wrap(v-oy,dy)*h.to_f64()).to_u64(),h-1)
+    out[x]=p[b*w+a]
+   }
+  },
+  .Image{c,m,soft,tint,plain} => {
+   let w = c.w.to_i64()
+   let h = c.h.to_i64()
+   let fx = c.w.to_f64()
+   let fy = c.h.to_f64()
+   // The rows that are there.
+   let t0 = c.y0.to_i64()
+   let t1 = std.num.min(c.y1.to_i64(),h)
+   if plain {
+    // Laid out for exactly these pixels: a copy.
+    let yy = (y.to_i64()+m.f.to_i64())
+    let far = m.e.to_i64()
+    if !c.stencil && yy>=t0 && yy<t1 && x0.to_i64()+far>=0 && x1.to_i64()+far<=w && x1>x0 {
+     let o = ((yy-t0)*w+x0.to_i64()+far).to_u64()
+     let n = x1-x0
+     let from = c.px.view_of()[o..o+n]
+     let to = out.slice_mut(x0,x1)
+     for i in 0..n { to[i]=from[i] }
+     return
+    }
+    for x in x0..x1 { let xx = x.to_i64()+m.e.to_i64(); let p = if xx>=0 && xx<w && yy>=t0 && yy<t1 { c.px[((yy-t0)*w+xx).to_u64()] } else { 0 }; out[x]=if c.stencil { let k = p>>24; dim(tint,k+(k>>7)) } else { p } }
+    return
+   }
+   for x in x0..x1 {
+    let u = px(m,x.to_f64()+0.5,y.to_f64()+0.5)*fx
+    let v = py(m,x.to_f64()+0.5,y.to_f64()+0.5)*fy
+    let p = if soft {
+     let a = std.f64.clamp(u-0.5,0.0,fx-1.0)
+     let b = std.f64.clamp(v-0.5,0.0,fy-1.0)
+     let i = a.to_i64()
+     let j0 = b.to_i64()
+     let j = std.num.clamp(j0,t0,t1-1)-t0
+     let kx = ((a-i.to_f64())*256.0).to_u32()
+     let ky = ((b-j0.to_f64())*256.0).to_u32()
+     let i2 = std.num.min(i+1,w-1)
+     let j2 = std.num.min(j+1,t1-1-t0)
+     let p0 = c.px[(j*w+i).to_u64()]
+     let p1 = c.px[(j*w+i2).to_u64()]
+     let p2 = c.px[(j2*w+i).to_u64()]
+     let p3 = c.px[(j2*w+i2).to_u64()]
+     if p0==p1 && p2==p3 && p0==p2 { p0 } else { blur4(p0,p1,p2,p3,kx,ky) }
+    } else { c.px[((std.num.clamp(v.floor().to_i64(),t0,t1-1)-t0)*w+std.num.clamp(u.floor().to_i64(),0,w-1)).to_u64()] }
+    out[x]=if c.stencil { let k = p>>24; dim(tint,k+(k>>7)) } else { p }
+   }
+  },
+  .Ramp{s,m} => { for x in x0..x1 { out[x]=ramp(s,px(m,x.to_f64()+0.5,y.to_f64()+0.5),py(m,x.to_f64()+0.5,y.to_f64()+0.5)) } },
+ }
+}
+@inline fn blur4(a:u32,b:u32,c:u32,d:u32,kx:u32,ky:u32) -> u32 {
+ let rb = mix2(mix2(a&0xff00ff,b&0xff00ff,kx),mix2(c&0xff00ff,d&0xff00ff,kx),ky)
+ let ga = mix2(mix2(a>>8&0xff00ff,b>>8&0xff00ff,kx),mix2(c>>8&0xff00ff,d>>8&0xff00ff,kx),ky)
+ rb|ga<<8
+}
+@inline fn mix2(a:u32,b:u32,k:u32) -> u32 { (a*(256-k)+b*k+0x800080)>>8&0xff00ff }
+fn ramp(s:Shade,x:f64,y:f64) -> u32 {
+ let none2 = s.back ?? 0
+ if x<s.box.x0.to_f64() || x>s.box.x1.to_f64() || y<s.box.y0.to_f64() || y>s.box.y1.to_f64() { return 0 }
+ if s.kind==2 {
+  let dx = s.v[2]-s.v[0]
+  let dy = s.v[3]-s.v[1]
+  let l = dx*dx+dy*dy
+  let t = if l==0.0 { 0.0 } else { ((x-s.v[0])*dx+(y-s.v[1])*dy)/l }
+  if (t<0.0 && !s.e0) || (t>1.0 && !s.e1) { return none2 }
+  return s.lut[(std.f64.clamp(t,0.0,1.0)*255.0+0.5).to_u64()]
+ }
+ if s.kind==3 {
+  let x0 = s.v[0]
+  let y0 = s.v[1]
+  let r0 = s.v[2]
+  let dx = s.v[3]-x0
+  let dy = s.v[4]-y0
+  let dr = s.v[5]-r0
+  let a = dx*dx+dy*dy-dr*dr
+  let b = (x-x0)*dx+(y-y0)*dy+r0*dr
+  let c = (x-x0)*(x-x0)+(y-y0)*(y-y0)-r0*r0
+  let ts:[f64;2] = [-1.0e9,-1.0e9]
+  if a.abs()<1e-9 { if b!=0.0 { ts[0]=c/(2.0*b) } } else {
+   let q = b*b-a*c
+   if q<0.0 { return none2 }
+   let r = q.sqrt()
+   ts[0]=std.f64.max((b+r)/a,(b-r)/a)
+   ts[1]=std.f64.min((b+r)/a,(b-r)/a)
+  }
+  for t in ts { if t> -1.0e8 && r0+t*dr>=0.0 && (t>=0.0 || s.e0) && (t<=1.0 || s.e1) { return s.lut[(std.f64.clamp(t,0.0,1.0)*255.0+0.5).to_u64()] } }
+  return none2
+ }
+ if s.kind==1 {
+  let i = undo(s.fm)
+  let u = px(i,x,y)
+  let v = py(i,x,y)
+  if u<s.dom[0] || u>s.dom[1] || v<s.dom[2] || v>s.dom[3] { return none2 }
+  let in2:Vec<f64> = [u,v]
+  return ink(s.space,run_func(s.f,in2))
+ }
+ none2
+}
+// Triangles with a colour on each corner, straight into a sheet.
+fn triangles(s:Shade,m:Mat,mut out:Vec<u32>,w:u64,h:u64) {
+ let fw = w.to_f64()
+ let fh = h.to_f64()
+ for t in 0..s.tint.len()/3 {
+  let x:[f64;3] = [0.0,0.0,0.0]
+  let y:[f64;3] = [0.0,0.0,0.0]
+  for i in 0u64..3 { let a = s.mesh[t*6+i*2].to_f64(); let b = s.mesh[t*6+i*2+1].to_f64(); x[i]=px(m,a,b); y[i]=py(m,a,b) }
+  let y0 = std.f64.max(std.f64.min(y[0],std.f64.min(y[1],y[2]))-0.5,0.0)
+  let y1 = std.f64.min(std.f64.max(y[0],std.f64.max(y[1],y[2]))+0.5,fh)
+  if y1<=y0 { continue }
+  let k = (y[1]-y[2])*(x[0]-x[2])+(x[2]-x[1])*(y[0]-y[2])
+  if k.abs()<1e-9 { continue }
+  let x0 = std.f64.max(std.f64.min(x[0],std.f64.min(x[1],x[2]))-0.5,0.0)
+  let x1 = std.f64.min(std.f64.max(x[0],std.f64.max(x[1],x[2]))+0.5,fw)
+  if x1<=x0 { continue }
+  // Half a pixel more than its due, or neighbours would show the paper between them.
+  let e = 0.5*(std.f64.max(std.f64.abs(y[1]-y[2])+std.f64.abs(x[2]-x[1]),std.f64.max(std.f64.abs(y[2]-y[0])+std.f64.abs(x[0]-x[2]),std.f64.abs(y[0]-y[1])+std.f64.abs(x[1]-x[0])))/k.abs())
+  for j in y0.to_u64()..y1.ceil().to_u64() {
+   if j>=h { break }
+   for i in x0.to_u64()..x1.ceil().to_u64() {
+    if i>=w { break }
+    let qx = i.to_f64()+0.5-x[2]
+    let qy = j.to_f64()+0.5-y[2]
+    let a = ((y[1]-y[2])*qx+(x[2]-x[1])*qy)/k
+    let b = ((y[2]-y[0])*qx+(x[0]-x[2])*qy)/k
+    let c = 1.0-a-b
+    if a< -e || b< -e || c< -e { continue }
+    let ca = std.f64.clamp(a,0.0,1.0)
+    let cb = std.f64.clamp(b,0.0,1.0)
+    let cc = std.f64.clamp(c,0.0,1.0)
+    let sum = ca+cb+cc
+    let v:u32 = 0xff000000
+    for q in 0u32..3 { let z = q*8; let col = ((s.tint[t*3]>>z&255).to_f64()*ca+(s.tint[t*3+1]>>z&255).to_f64()*cb+(s.tint[t*3+2]>>z&255).to_f64()*cc)/sum; v|=std.num.min((col+0.5).to_u32(),255)<<z }
+    out[j*w+i]=v
+   }
+  }
+ }
+}

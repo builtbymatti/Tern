@@ -1,0 +1,215 @@
+namespace engine
+// The engine as a process of its own. The app writes a request into its standard input and reads the answer from its
+// standard output; pixels go through a piece of shared memory. A file that brings it down costs the app one page and
+// a restart, never the window or what the reader has changed.
+shareable extern service Pane {
+ fn start(d:u64) -> u64 = "CFDataGetBytePtr"
+ fn open(name:u64,how:i32) -> i32 = "shm_open"
+ fn map(at:u64,len:u64,prot:i32,how:i32,fd:i32,off:i64) -> u64 = "mmap"
+ fn alarm(seconds:u32) -> u32 = "alarm"
+ fn pour(at:u64,n:u64,from:[u32]) = "engine_pour"
+ fn peek(at:u64,n:u64) -> u32 = "engine_peek"
+}
+@c_fn("engine_pour") pub fn c_pour(mut out:[u32],from:[u32]) { for i in 0..std.num.min(out.len(),from.len()) { let p = from[i]; out[i]=(p&0xff00ff00)|(p>>16&255)|(p&255)<<16 } }
+@c_fn("engine_peek") pub fn c_peek(at:[u32]) -> u32 { if at.is_empty() { 0 } else { at[0] } }
+// The last words of the shared memory are a note from the app: anything but zero means nobody waits for this drawing.
+const LAST_WORDS:u64 = 16
+// How long one request may take before the process gives up on itself. The app starts a new one.
+const PATIENCE:u32 = 25
+const OPEN:u32 = 1
+const DRAW:u32 = 2
+const READ:u32 = 3
+const TEXTS:u32 = 4
+const SAVE:u32 = 5
+struct Wire { got:std.bytes.Bytes, from:u64 }
+// The next request, or nothing when the app is gone.
+fn Wire.next(mut w:Wire) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+ while true {
+  let have = w.got.len()-w.from
+  if have>=4 {
+   let n = word(w.got.view_of(),w.from).to_u64()
+   if n>64_000_000 { return .None }
+   if have>=n+4 {
+    let body = w.got.view_of()[w.from+4..w.from+4+n].to_vec()
+    w.from+=n+4
+    if w.from==w.got.len() { w.got.clear(); w.from=0 }
+    return .Some(move body)
+   }
+  }
+  let more = try { std.sys.Stdio.read_in(mut w.got)? } catch { std.sys.IoError{..} => 0u64 }
+  if more==0 { return .None }
+ }
+ .None
+}
+fn reply(status:u32,b:[u8]) -> bool needs { std.sys.Stdio } {
+ let h:Vec<u8> = Vec.with_capacity_u8(b.len()+8)
+ h.push_u32_le((b.len()+4).to_u32())
+ h.push_u32_le(status)
+ h.push_bytes(b)
+ try { std.sys.Stdio.write_out(h)?; true } catch { std.sys.IoError{..} => false }
+}
+fn put_f32(mut b:Vec<u8>,v:f32) { b.push_u32_le(std.f32.to_bits(v)) }
+fn put_area(mut b:Vec<u8>,a:Area) { put_f32(mut b,a.x0); put_f32(mut b,a.y0); put_f32(mut b,a.x1); put_f32(mut b,a.y1) }
+fn put_bytes(mut b:Vec<u8>,s:[u8]) { b.push_u32_le(s.len().to_u32()); b.push_bytes(s); while b.len()%4!=0 { b.push(0) } }
+fn put_units(mut b:Vec<u8>,u:Vec<u16>) { b.push_u32_le(u.len().to_u32()); for c in u { b.push_u16_le(c) }; if u.len()%2==1 { b.push_u16_le(0) } }
+struct Reel { page:u32, stamp:u64, tape:Tape, weight:u64 }
+struct Bench { k:Keep, w:World, kept:Vec<Reel>, casts:Casts, homes:Map<u32,u32> }
+fn stamp_of(d:[u8]) -> u64 { let h:u64 = 1469598103934665603; for c in d { h=(h^c.to_u64())&0xffffffffffff; h=h*1099&0xffffffffffffff }; h }
+// The page's tape, from the last few that were made or made now.
+fn Bench.tape(mut s:Bench,f:File,sheets:Vec<Sheet>,page:u32,changes:[u8]) -> u64 needs { std.sys.Fs } {
+ let stamp = stamp_of(changes)
+ for i in 0..s.kept.len() { if s.kept[i].page==page && s.kept[i].stamp==stamp { let last = s.kept.len()-1; if i!=last { if s.kept.try_remove(i) is .Some(x) { s.kept.push(x) } }; return last } }
+ if s.w.shelf.fonts.len()>3000 || s.w.album.pics.len()>20_000 { let hidden = s.w.hidden.clone(); s.w=World.new(); s.w.hidden=move hidden; s.kept.clear(); s.casts=no_casts() }
+ let ch = changes_of(changes)
+ let t = tape_of(f,mut s.k,mut s.w,sheets[page.to_u64()],ch)
+ let weight = t.weight()
+ let sum = weight
+ for x in s.kept { sum+=x.weight }
+ while !s.kept.is_empty() && (sum>40_000_000 || s.kept.len()>=24) { sum-=s.kept[0].weight; let _ = s.kept.try_remove(0) }
+ s.kept.push(Reel{page:page,stamp:stamp,tape:move t,weight:weight})
+ s.kept.len()-1
+}
+fn facts_of(f:File,s:Vec<Sheet>) -> Vec<u8> {
+ let b:Vec<u8> = Vec.with_capacity_u8(s.len()*20+16)
+ b.push_u32_le(s.len().to_u32())
+ b.push_u32_le(f.rights)
+ b.push_u32_le(if f.lock.on { 1 } else { 0 })
+ b.push_u32_le(if f.mended { 1 } else { 0 })
+ for x in s { put_area(mut b,x.crop); b.push_u32_le(x.turn) }
+ b
+}
+fn draw_part(f:File,mut s:Bench,sheets:Vec<Sheet>,q:[u8],pane:u64,room:u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Pix, Pane } {
+ let i:u64 = 4
+ let page = next32(q,mut i)
+ let turn = next32(q,mut i)
+ let full_w = next32(q,mut i)
+ let full_h = next32(q,mut i)
+ let x = next32(q,mut i)
+ let y = next32(q,mut i)
+ let w = next32(q,mut i).to_u64()
+ let h = next32(q,mut i).to_u64()
+ let stride = next32(q,mut i).to_u64()
+ let changes = next_bytes(q,mut i)
+ if page.to_u64()>=sheets.len() || w==0 || h==0 || w>30_000 || h>30_000 || stride<w || stride>w+64 || stride*h*4+LAST_WORDS>room || full_w==0 || full_h==0 { return reply(9,"") }
+ let t0 = std.perf.now_ns()
+ let id = s.tape(f,sheets,page,changes)
+ let t1 = std.perf.now_ns()
+ let sheet = Sheet{turn:turn%360/90*90,..sheets[page.to_u64()]}
+ let (pw,ph) = size_of(sheet)
+ let m = times(times(onto(sheet,1.0),mat(full_w.to_f64()/pw,0.0,0.0,full_h.to_f64()/ph,0.0,0.0)),mat(1.0,0.0,0.0,1.0,0.0-x.to_f64(),0.0-y.to_f64()))
+ if s.casts.weight()>48_000_000 { s.casts=no_casts() }
+ let casts = std.mem.replace(mut s.casts,no_casts())
+ gather(f,s.w.album,s.kept[id].tape,m,w,h,mut casts)
+ let t2 = std.perf.now_ns()
+ let done = render_out(s.w,casts,s.kept[id].tape,m,stride,h,pane,pane+room-LAST_WORDS,0xffffffff)
+ let t3 = std.perf.now_ns()
+ s.casts=move casts
+ if !done { return reply(10,"") }
+ let b:Vec<u8> = []
+ for v in [t1-t0,t2-t1,t3-t2] { b.push_u32_le((v/1000).to_u32()) }
+ reply(0,b)
+}
+fn read_part(f:File,mut s:Bench,sheets:Vec<Sheet>,q:[u8]) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+ let i:u64 = 4
+ let page = next32(q,mut i)
+ if page.to_u64()>=sheets.len() { return reply(9,"") }
+ if s.homes.len()==0 { s.homes=homes_of(sheets) }
+ let id = s.tape(f,sheets,page,"")
+ let said = read_page(s.kept[id].tape)
+ let b:Vec<u8> = []
+ put_units(mut b,said.units)
+ b.push_u32_le(said.signs.len().to_u32())
+ for x in said.signs { b.push_u32_le(x.u0); b.push_u32_le(x.u1); b.push_u32_le(x.line); put_area(mut b,x.box) }
+ let marks = marks_of(f,mut s.k,s.homes,sheets[page.to_u64()])
+ b.push_u32_le(marks.len().to_u32())
+ for m in marks {
+  for v in [m.spot,m.kind,m.rgb,m.flags,m.page] { b.push_u32_le(v) }
+  put_f32(mut b,m.y)
+  put_area(mut b,m.box)
+  b.push_u32_le(m.boxes.len().to_u32())
+  for a in m.boxes { put_area(mut b,a) }
+  put_bytes(mut b,m.words)
+  put_bytes(mut b,m.way)
+ }
+ reply(0,b)
+}
+@derive(Copy)
+struct Batch { from:u64, to:u64 }
+// The text of many pages, for searching. Every core reads a few of them with fonts of its own.
+fn texts_part(f:File,sheets:Vec<Sheet>,hidden:Set<u32>,q:[u8]) -> bool needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+ let from = word(q,4).to_u64()
+ let n = word(q,8).to_u64()
+ if from>=sheets.len() || n>sheets.len()-from { return reply(9,"") }
+ let runs:Vec<Batch> = []
+ let i = from
+ while i<from+n { let e = std.num.min(i+8,from+n); runs.push(Batch{from:i,to:e}); i=e }
+ let parts = std.tasks.par_map_dynamic(runs,1) { (r:Batch) -> Vec<u8> =>
+  let k = Keep.new()
+  let w = World.new()
+  w.hidden=hidden.clone()
+  let b:Vec<u8> = []
+  for j in r.from..r.to { let t = tape_of(f,mut k,mut w,sheets[j]); let s = read_page(t); put_units(mut b,s.units) }
+  b
+ }
+ let b:Vec<u8> = []
+ for p in parts { b.push_bytes(p) }
+ reply(0,b)
+}
+fn save_part(f:File,mut s:Bench,sheets:Vec<Sheet>,q:[u8]) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+ let i:u64 = 4
+ let path = next_bytes(q,mut i)
+ let alone = next32(q,mut i)!=0
+ let n = next32(q,mut i).to_u64()
+ let leaves:Vec<Leaf> = []
+ for _ in 0..n { if i>=q.len() { break }; let from = next32(q,mut i); let turn = next32(q,mut i); leaves.push(Leaf{from:from,turn:turn%360/90*90,changes:next_bytes(q,mut i)}) }
+ if leaves.is_empty() || leaves.len()!=n { return reply(9,"") }
+ let salt:Vec<u8> = []
+ salt.push_bytes(path)
+ let now = std.perf.now_ns()
+ salt.push_u32_le((now&0xffffffff).to_u32())
+ salt.push_u32_le((now>>32).to_u32())
+ let b = save(f,mut s.k,sheets,leaves,alone,salt)
+ let ok = try { std.sys.Fs.write_atomic(std.text.from_utf8_slice(path)?,b)?; true } catch { std.sys.IoError{..} => false, std.Malformed => false }
+ reply(if ok { 0 } else { 7 },"")
+}
+// One open document, until the app asks for another or goes away.
+fn session(d:[u8],pass:[u8],mut wire:Wire,pane:u64,room:u64) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Pix, Pane } {
+ let f = open_file(d,pass) catch { Trouble.NotPdf => { let _ = reply(3,""); return wire.next() }, Trouble.Locked => { let _ = reply(4,""); return wire.next() }, Trouble.Broken => { let _ = reply(5,""); return wire.next() } }
+ let s = Bench{k:Keep.new(),w:World.new(),kept:[],casts:no_casts(),homes:Map.new()}
+ let sheets = sheets_of(f,mut s.k)
+ if sheets.is_empty() { let _ = reply(5,""); return wire.next() }
+ s.w.hidden=hidden_layers(f,mut s.k)
+ if !reply(0,facts_of(f,sheets)) { return .None }
+ while true {
+  let _ = Pane.alarm(0)
+  let .Some(q) = wire.next() else { return .None }
+  let verb = word(q,0)
+  // A big file takes a while to write, and nobody else can finish it.
+  let _ = Pane.alarm(if verb==SAVE { PATIENCE*8 } else { PATIENCE })
+  let on = if verb==OPEN { return .Some(move q) } else if verb==DRAW { draw_part(f,mut s,sheets,q,pane,room) } else if verb==READ { read_part(f,mut s,sheets,q) } else if verb==TEXTS { texts_part(f,sheets,s.w.hidden,q) } else if verb==SAVE { save_part(f,mut s,sheets,q) } else { reply(9,"") }
+  if !on { return .None }
+ }
+ .None
+}
+// serve NAME LENGTH
+fn serve(name:str,room:u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Pix, Pane } {
+ let fd = Pane.open(Pane.start(Pix.data(0,"$name\0")),2)
+ if fd<0 { return 2 }
+ let pane = Pane.map(0,room,3,1,fd,0)
+ if pane==std.u64.MAX { return 2 }
+ let wire = Wire{got:std.bytes.Bytes.new(),from:0}
+ let q = wire.next()
+ while true {
+  let .Some(b) = q else { return 0 }
+  if word(b,0)!=OPEN { if !reply(8,"") { return 0 }; q=wire.next(); continue }
+  let _ = Pane.alarm(PATIENCE)
+  let i:u64 = 4
+  let path = next_bytes(b,mut i)
+  let pass = next_bytes(b,mut i)
+  let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(latin_path(path))) catch { std.sys.IoError{..} => { let _ = reply(6,""); q=wire.next(); continue } }
+  q=session(map.view_of(),pass,mut wire,pane,room)
+  try { map.close()? } catch { std.os.Errno{..} => { return 2 } }
+ }
+ 0
+}
+fn latin_path(p:[u8]) -> str { std.text.from_utf8_slice(p) ?? "" }

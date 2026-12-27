@@ -1,0 +1,293 @@
+namespace engine
+// Big JPEG pictures, on all cores at once. Scans often start afresh at every row of blocks, and then every row can be
+// unpacked on its own; otherwise only reading the bits happens in one go. Whatever is unusual takes the other road.
+struct JPlan { w:u64, h:u64, mx:u64, my:u64, hs:Vec<u64>, vs:Vec<u64>, mh:u64, mv:u64, q:Vec<[f32;64]>, dc:Vec<JHuff>, ac:Vec<JHuff>, dt:Vec<u64>, at2:Vec<u64>, rows:u64, starts:Vec<u64>, plain:bool, size:u64, base:u64 }
+// Reads the head of the file. Only the simplest kind counts: one pass, eight bits, one or three colours.
+fn jpeg_plan(d:[u8]) -> Option<JPlan> {
+ let q:[u16;256] = [0;256]
+ let p = JPlan{w:0,h:0,mx:0,my:0,hs:[],vs:[],mh:1,mv:1,q:[],dc:[no_huff(),no_huff(),no_huff(),no_huff()],ac:[no_huff(),no_huff(),no_huff(),no_huff()],dt:[],at2:[],rows:0,starts:[],plain:false,size:8,base:0}
+ let ids:Vec<u8> = []
+ let tq:Vec<u64> = []
+ let gap:u64 = 0
+ let adobe:i64 = -1
+ let i:u64 = 2
+ while i+4<=d.len() {
+  if d[i]!=255 { return .None }
+  let m = d[i+1]
+  if m==255 { i+=1; continue }
+  if m<0xc0 || m==0xd8 || m==0xd9 || (m>=0xd0 && m<=0xd7) { return .None }
+  let end = i+2+be16(d,i+2)
+  let o = i+4
+  if end>d.len() { return .None }
+  if m==0xdb { while o+65<=end { let t = d[o]; o+=1; if t>>4!=0 { return .None }; let id = (t&3).to_u64(); for z in 0u64..64 { q[id*64+ZIGZAG[z].to_u64()]=d[o+z].to_u16() }; o+=64 } }
+  else if m==0xc4 { while o+17<=end { let t = d[o]; o+=1; let used:u64 = 0; let x = read_huff(d,o,mut used); if t>>4==0 { p.dc[(t&3).to_u64()]=move x } else { p.ac[(t&3).to_u64()]=move x }; o+=used } }
+  else if m==0xdd { gap=be16(d,o) }
+  else if m==0xee && has(d,o,"Adobe") { adobe=at(d,o+11).to_i64() }
+  else if m==0xc0 || m==0xc1 {
+   if p.w!=0 || at(d,o)!=8 { return .None }
+   p.h=be16(d,o+1)
+   p.w=be16(d,o+3)
+   let n = at(d,o+5).to_u64()
+   if p.w==0 || p.h==0 || (n!=1 && n!=3) { return .None }
+   for c in 0..n { let s = at(d,o+7+c*3).to_u64(); ids.push(at(d,o+6+c*3)); p.hs.push(if n==1 { 1 } else { s>>4 }); p.vs.push(if n==1 { 1 } else { s&15 }); tq.push((at(d,o+8+c*3)&3).to_u64()) }
+   for c in 0..n { if p.hs[c]<1 || p.hs[c]>2 || p.vs[c]<1 || p.vs[c]>2 || (c>0 && (p.hs[c]!=1 || p.vs[c]!=1)) { return .None } }
+   p.mh=p.hs[0]
+   p.mv=p.vs[0]
+  }
+  else if m>=0xc2 && m<=0xcf && m!=0xc8 && m!=0xcc { return .None }
+  else if m==0xda {
+   let n = ids.len()
+   if n==0 || at(d,o).to_u64()!=n { return .None }
+   for c in 0..n { if at(d,o+1+c*2)!=ids[c] { return .None }; let t = at(d,o+2+c*2); p.dt.push((t>>4&3).to_u64()); p.at2.push((t&3).to_u64()); let z:[f32;64] = [0.0;64]; for j in 0u64..64 { z[j]=q[tq[c]*64+j].to_f32() }; p.q.push(z) }
+   for c in 0..n { if p.dc[p.dt[c]].fast.is_empty() || p.ac[p.at2[c]].fast.is_empty() { return .None } }
+   if n==3 && (adobe==0 || (ids[0]==82 && ids[1]==71 && ids[2]==66)) { p.plain=true }
+   p.mx=(p.w+p.mh*8-1)/(p.mh*8)
+   p.my=(p.h+p.mv*8-1)/(p.mv*8)
+   p.starts.push(end)
+   p.rows=p.my
+   if gap>0 {
+    if gap%p.mx!=0 { return .None }
+    p.rows=gap/p.mx
+    let need = (p.my+p.rows-1)/p.rows
+    let b = end
+    while p.starts.len()<need { b=find_byte(d,b,255); if b+1>=d.len() { return .None }; let e = d[b+1]; if e>=0xd0 && e<=0xd7 { if (e-0xd0).to_u64()!=(p.starts.len()-1)%8 { return .None }; p.starts.push(b+2) } else if e!=0 && e!=255 { return .None }; b+=if e==255 { 1 } else { 2 } }
+   }
+   return .Some(move p)
+  }
+  i=end
+ }
+ .None
+}
+fn find_byte(d:[u8],from:u64,c:u8) -> u64 { let i = from; while i<d.len() && d[i]!=c { i+=1 }; i }
+// The bits of one block. Says where its last number stands, so that empty corners cost nothing.
+@inline fn block_of(d:[u8],mut b:JBits,dc:JHuff,ac:JHuff,mut was:i32,mut t:[i16]) -> u64 {
+ let s = b.sym(d,dc)
+ if s>15 { b.over=true; return 0 }
+ was=std.num.clamp(was+grow_bits(b.take(d,s),s),-32768,32767)
+ t[0]=was.to_i16()
+ let k:u64 = 1
+ let last:u64 = 0
+ while k<64 {
+  let rs = b.sym(d,ac)
+  let r = (rs>>4).to_u64()
+  let z = rs&15
+  if z==0 { if r<15 { break }; k+=16; continue }
+  k+=r
+  if k>63 { break }
+  let p = ZIGZAG[k].to_u64()&63
+  t[p]=std.num.clamp(grow_bits(b.take(d,z),z),-32768,32767).to_i16()
+  last|=p
+  k+=1
+ }
+ last
+}
+@inline fn level(v:f32) -> u8 { std.f32.clamp(v+128.5,0.0,255.0).to_u8() }
+fn put(co:[i16],last:u64,q:[f32;64],side:u64,mut out:[u8],o:u64,row:u64) {
+ let t:[f32;64] = [0.0;64]
+ if last==0 { t[0]=co[0].to_f32()*q[0] } else { for z in 0u64..64 { t[z]=co[z].to_f32()*q[z] } }
+ if side==8 { put8(mut t,last,mut out,o,row) } else if side==4 { put4(t,last,mut out,o,row) } else { put_small(t,side,mut out,o,row) }
+}
+fn put8(mut t:[f32;64],last:u64,mut out:[u8],o:u64,row:u64) {
+ if last==0 { let v = level(t[0]*0.125); for y in 0u64..8 { for x in 0u64..8 { out[o+y*row+x]=v } }; return }
+ // Rows that hold nothing stay as they are. `last` has every bit that any place had.
+ let deep = last>>3
+ for z in 0u64..8 { if z|deep==deep { turn8(mut t,z*8,1) } }
+ for z in 0u64..8 { turn8(mut t,z,8) }
+ for y in 0u64..8 { let r = o+y*row; for x in 0u64..8 { out[r+x]=level(t[y*8+x]) } }
+}
+fn put4(t:[f32;64],last:u64,mut out:[u8],o:u64,row:u64) {
+ if last==0 { let v = level(t[0]*0.125); for y in 0u64..4 { for x in 0u64..4 { out[o+y*row+x]=v } }; return }
+ let s:[f32;16] = [0.0;16]
+ for y in 0u64..4 {
+  let a = t[y*8]*0.5
+  let c = t[y*8+2]*0.5
+  let b = t[y*8+1]
+  let e = t[y*8+3]
+  let p = b*0.65328148+e*0.27059805
+  let q = b*0.27059805-e*0.65328148
+  s[y*4]=a+c+p
+  s[y*4+1]=a-c+q
+  s[y*4+2]=a-c-q
+  s[y*4+3]=a+c-p
+ }
+ for x in 0u64..4 {
+  let a = s[x]*0.5
+  let c = s[x+8]*0.5
+  let b = s[x+4]
+  let e = s[x+12]
+  let p = b*0.65328148+e*0.27059805
+  let q = b*0.27059805-e*0.65328148
+  out[o+x]=level((a+c+p)*0.5)
+  out[o+row+x]=level((a-c+q)*0.5)
+  out[o+row*2+x]=level((a-c-q)*0.5)
+  out[o+row*3+x]=level((a+c-p)*0.5)
+ }
+}
+fn put_small(t:[f32;64],size:u64,mut out:[u8],o:u64,row:u64) {
+ if size==1 { out[o]=level(t[0]*0.125); return }
+ let a = t[0]*0.125
+ let b = t[1]*0.125
+ let c = t[8]*0.125
+ let e = t[9]*0.125
+ out[o]=level(a+b+c+e)
+ out[o+1]=level(a-b+c-e)
+ out[o+row]=level(a+b-c-e)
+ out[o+row+1]=level(a-b-c+e)
+}
+// The size a colour's blocks come out at: colours that are stored coarser lose less when the whole picture shrinks.
+fn side_of(p:JPlan,c:u64) -> u64 { if c>0 && p.mh==2 && p.mv==2 { std.num.min(p.size*2,8) } else { p.size } }
+fn wide_plane(p:JPlan,c:u64) -> u64 { p.mx*p.hs[c]*side_of(p,c) }
+fn tall_part(p:JPlan,c:u64) -> u64 { p.vs[c]*side_of(p,c) }
+fn row_bytes(p:JPlan) -> u64 { let n:u64 = 0; for c in 0..p.hs.len() { n+=wide_plane(p,c)*tall_part(p,c) }; n }
+// One stretch of block rows: all colours of a row stand one after another.
+fn unpack_rows(d:[u8],p:JPlan,j:u64,mut out:[u8]) {
+ let b = JBits{p:p.starts[j],hold:0,n:0,over:false}
+ let was:[i32;3] = [0;3]
+ let each = row_bytes(p)
+ let n = p.hs.len()
+ for r in 0..out.len()/each {
+  for x in 0..p.mx {
+   let base = r*each
+   for c in 0..n {
+    let side = side_of(p,c)
+    let row = wide_plane(p,c)
+    for v in 0..p.vs[c] { for h in 0..p.hs[c] {
+     let t:[i16;64] = [0;64]
+     let w = was[c]
+     let last = block_of(d,mut b,p.dc[p.dt[c]],p.ac[p.at2[c]],mut w,mut t)
+     was[c]=w
+     put(t,last,p.q[c],side,mut out,base+v*side*row+(x*p.hs[c]+h)*side,row)
+    } }
+    base+=row*tall_part(p,c)
+   }
+  }
+ }
+}
+// Without marks to start from, one core reads the bits of the whole picture and all of them do the rest.
+struct Loose { co:Vec<i16>, last:Vec<u8>, each:u64 }
+fn read_loose(d:[u8],p:JPlan) -> Loose {
+ let each:u64 = 0
+ for c in 0..p.hs.len() { each+=p.hs[c]*p.vs[c] }
+ let l = Loose{co:Vec.filled<i16>(each*p.mx*p.my*64,0),last:Vec.filled<u8>(each*p.mx*p.my,0),each:each}
+ let b = JBits{p:p.starts[0],hold:0,n:0,over:false}
+ let was:[i32;3] = [0;3]
+ let k:u64 = 0
+ for _ in 0..p.mx*p.my {
+  for c in 0..p.hs.len() {
+   let w = was[c]
+   for _ in 0..p.hs[c]*p.vs[c] { l.last[k]=block_of(d,mut b,p.dc[p.dt[c]],p.ac[p.at2[c]],mut w,mut l.co.slice_mut(k*64,k*64+64)).to_u8(); k+=1 }
+   was[c]=w
+  }
+  if b.over && b.p+2>=d.len() { break }
+ }
+ l
+}
+fn loose_row(l:Loose,p:JPlan,j:u64,mut out:[u8]) {
+ let k = j*p.mx*l.each
+ for x in 0..p.mx {
+  let base:u64 = 0
+  for c in 0..p.hs.len() {
+   let side = side_of(p,c)
+   let row = wide_plane(p,c)
+   for v in 0..p.vs[c] { for h in 0..p.hs[c] { put(l.co.view_of()[k*64..k*64+64],l.last[k].to_u64(),p.q[c],side,mut out,base+v*side*row+(x*p.hs[c]+h)*side,row); k+=1 } }
+   base+=row*tall_part(p,c)
+  }
+ }
+}
+@inline fn tone_of(v:i32) -> u32 { if v<0 { 0 } else if v>255 { 255 } else { v.to_u32() } }
+@inline fn mixed(y:i32,b0:i32,r0:i32) -> u32 {
+ let b = b0-128
+ let r = r0-128
+ let rr = tone_of(y+((91881*r+32768)>>16))
+ let gg = tone_of(y-((22554*b+46802*r+32767)>>16))
+ let bb = tone_of(y+((116130*b+32768)>>16))
+ rr|gg<<8|bb<<16|0xff000000
+}
+// Unpacks the picture at `size` eighths of what it is, or only its rows from `lo` to `hi`: the others stay empty.
+// Nothing comes back when the file is of another kind or damaged.
+fn quick_jpeg(d:[u8],size:u64,lo:u64,hi:u64,mut r:Raw) -> bool needs { std.tasks.Tasks } {
+ let .Some(p) = jpeg_plan(d) else { return false }
+ // Coarser across only: rare, and better left to the exact way.
+ if p.mh!=p.mv || p.w*p.h>400_000_000 { return false }
+ p.size=size
+ let each = row_bytes(p)
+ let n = p.hs.len()
+ // The rows of blocks that are needed, and one more on either side, whose colours reach in. Only they get memory.
+ let tall = tall_part(p,0)
+ let j1 = std.num.min((hi+tall-1)/tall+1,p.my)
+ let j0 = std.num.min(std.num.max(lo/tall,1)-1,j1-1)
+ let own = p.starts.len()>1 || p.my==1 || p.w*p.h>60_000_000
+ let first = if own { j0/p.rows } else { j0 }
+ p.base=if own { first*p.rows } else { j0 }
+ if own { j1=std.num.min((j1+p.rows-1)/p.rows*p.rows,p.my) }
+ let planes = Vec.filled<u8>(each*(j1-p.base),0)
+ if own { std.tasks.par_for_chunks_mut(mut planes.view_of_mut(),each*p.rows) { (j:u64,mut part:[u8]) -> () => unpack_rows(d,p,first+j,mut part) } }
+ else { let l = read_loose(d,p); std.tasks.par_for_chunks_mut(mut planes.view_of_mut(),each) { (j:u64,mut part:[u8]) -> () => loose_row(l,p,first+j,mut part) } }
+ r.w=(p.w*size+7)/8
+ r.h=(p.h*size+7)/8
+ let yw = wide_plane(p,0)
+ let rows:u64 = 64
+ let end = std.num.min(hi,r.h)
+ let top = std.num.min(lo,end-1)
+ r.top=top
+ let w = r.w
+ let h = r.h
+ if n==1 {
+  r.kind=2
+  r.row=w
+  r.d=Vec.filled<u8>(w*(end-top),0)
+  std.tasks.par_for_chunks_mut(mut r.d.view_of_mut(),w*rows) { (j:u64,mut part:[u8]) -> () => for y in 0..part.len()/w { let o = (top-p.base*tall+j*rows+y)*yw; for x in 0..w { part[y*w+x]=planes[o+x] } } }
+  return true
+ }
+ r.kind=4
+ r.px=Vec.filled<u32>(w*(end-top),0)
+ std.tasks.par_for_chunks_mut(mut r.px.view_of_mut(),w*rows) { (j:u64,mut part:[u32]) -> () => mix_rows(p,planes,top+j*rows,w,h,mut part) }
+ true
+}
+fn mix_rows(p:JPlan,planes:Vec<u8>,y0:u64,w:u64,h:u64,mut out:[u32]) {
+ let each = row_bytes(p)
+ let yw = wide_plane(p,0)
+ let yt = tall_part(p,0)
+ let cw = wide_plane(p,1)
+ let ct = tall_part(p,1)
+ let all = planes.view_of()
+ // Where a row of a colour starts.
+ let far = (h*ct+yt-1)/yt
+ let b1:Vec<i32> = Vec.filled<i32>(w+2,128)
+ let r1:Vec<i32> = Vec.filled<i32>(w+2,128)
+ for q in 0..out.len()/w {
+  let y = y0+q
+  let yo = (y/yt-p.base)*each+y%yt*yw
+  let line = all[yo..yo+w]
+  if cw==yw && ct==yt {
+   let bo = (y/ct-p.base)*each+yw*yt+y%ct*cw
+   let bs = all[bo..bo+w]
+   let rs = all[bo+cw*ct..bo+cw*ct+w]
+   if p.plain { for x in 0..w { out[q*w+x]=line[x].to_u32()|bs[x].to_u32()<<8|rs[x].to_u32()<<16|0xff000000 } }
+   else { for x in 0..w { out[q*w+x]=mixed(line[x].to_i32(),bs[x].to_i32(),rs[x].to_i32()) } }
+   continue
+  }
+  // Half as many colour samples both ways: three parts of the near one, one part of the next.
+  let near = y/2
+  let next = if y%2==0 { if near>0 { near-1 } else { 0 } } else { std.num.min(near+1,far-1) }
+  let half = (w+1)/2
+  let no = (near/ct-p.base)*each+yw*yt+near%ct*cw
+  let xo = (next/ct-p.base)*each+yw*yt+next%ct*cw
+  spread(all[no..no+half],all[xo..xo+half],mut b1)
+  spread(all[no+cw*ct..no+cw*ct+half],all[xo+cw*ct..xo+cw*ct+half],mut r1)
+  if p.plain { for x in 0..w { out[q*w+x]=line[x].to_u32()|b1[x].to_u32()<<8|r1[x].to_u32()<<16|0xff000000 } }
+  else { for x in 0..w { out[q*w+x]=mixed(line[x].to_i32(),b1[x],r1[x]) } }
+ }
+}
+fn spread(a:[u8],b:[u8],mut out:Vec<i32>) {
+ let n = a.len()
+ let last = a[0].to_i32()*3+b[0].to_i32()
+ let cur = last
+ for x in 0..n {
+  let next = if x+1<n { a[x+1].to_i32()*3+b[x+1].to_i32() } else { cur }
+  out[x*2]=(cur*3+last+8)>>4
+  out[x*2+1]=(cur*3+next+7)>>4
+  last=cur
+  cur=next
+ }
+}

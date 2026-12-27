@@ -1,17 +1,17 @@
 namespace tern
-// Find as you type. Four background lanes read the file sixteen pages at a time through documents of
-// their own, so memory stays flat and the open document is never blocked. Folded text hangs off each
-// page object, which means it follows the page through every reorder and undo.
-priv const CHUNK:u64 = 16
-// Reading starts with the page being looked at and goes round the end. The first pages are shared out in small
-// bites, one for each lane, so what is near is known long before the rest.
-priv const BITE:u64 = 4
+// Find as you type. The engine reads the file 64 pages at a time, on every core, and whatever is needed on
+// screen goes in between. Folded text hangs off each page object, which means it follows the page through every
+// reorder and undo.
+priv const CHUNK:u64 = 64
+// Reading starts with the page being looked at and goes round the end. The first bite is small, so what is near is
+// known long before the rest.
+priv const BITE:u64 = 8
 priv fn bites(from:u64,n:u64) -> Vec<Span> {
  let list = Vec<Span>.new()
  let at = if from<n { from } else { 0 }
  let left = n
  while left>0 {
-  let len = std.num.min(std.num.min(if list.len()<4 { BITE } else { CHUNK },left),n-at)
+  let len = std.num.min(std.num.min(if list.is_empty() { BITE } else { CHUNK },left),n-at)
   list.push(Span{at:at,len:len})
   at=(at+len)%n
   left-=len
@@ -76,41 +76,41 @@ priv fn find_close(select:bool) needs { Mac } {
  let hit = get(c"match")
  set(get(c"find"),c"setHidden:",1)
  turn_on(get(c"searchCell"),false)
- set(pdf(),c"setHighlightedSelections:",0)
  set(win(),c"makeFirstResponder:",pdf())
- if select && hit!=0 && length(msg(get(c"query"),c"stringValue"))>0 {
-  set(hit,c"setColor:",0)
-  set(pdf(),c"setCurrentSelection:animate:",hit,0)
-  selection_bar()
- }
+ if select && hit!=0 && length(msg(get(c"query"),c"stringValue"))>0 { keep(c"anchor",0); choose_words(one(hit)); selection_bar() }
  keep(c"match",0)
+ wash_all()
 }
 priv fn index_drop() needs { Mac } {
- if get(c"readers")!=0 { set(get(c"readers"),c"cancelAllOperations") }
  keep(c"edition",number(count_of(get(c"edition"))+1))
- for k in [c"indexing",c"read",c"hits",c"order",c"match",c"hit",c"clear",c"needle"] { keep(k,0) }
+ for k in [c"indexing",c"read",c"hits",c"match",c"hit",c"clear",c"needle"] { keep(k,0) }
 }
 priv fn index_start() needs { Mac } {
  if raised(c"indexing") || doc()==0 { return }
  raise(c"indexing",true)
  keep(c"read",number(0))
- // A file that needed its password is open here and nowhere else, so its text is read from these pages.
- let shared = raised(c"unlocked")
- if shared { remember_order() }
- for bite in bites(here(),original()) {
+ for bite in bites(source_of(page_at(here())),count(born())) {
   let job = many()
-  set(job,c"addObject:",get(c"edition"))
-  set(job,c"addObject:",number(bite.at))
-  set(job,c"addObject:",number(bite.len))
-  set(job,c"addObject:",if shared { get(c"order") } else { msg(doc(),c"documentURL") })
-  enqueue(lane_of(c"readers",4),c"read:",job)
+  for o in [engine(),get(c"edition"),number(bite.at),number(bite.len)] { set(job,c"addObject:",o) }
+  let _ = errand(c"read:",job,0)
  }
+}
+// The engine that was reading is gone. The new one starts over; what is folded already stays.
+priv fn index_feed() needs { Mac } {
+ if !raised(c"indexing") || all_read() { return }
+ keep(c"edition",number(count_of(get(c"edition"))+1))
+ raise(c"indexing",false)
+ index_start()
 }
 priv fn fold_text(s:u64) -> u64 needs { Mac } {
  let n = length(s)
+ let src = msg(Mac.cls(c"NSMutableData"),c"dataWithLength:",n*2)
+ if n>0 { set(s,c"getCharacters:range:",msg(src,c"mutableBytes"),0,n) }
+ fold_bytes(src)
+}
+priv fn fold_bytes(src:u64) -> u64 needs { Mac } {
+ let n = length(src)/2
  let data = Mac.cls(c"NSMutableData")
- let src = msg(data,c"dataWithLength:",n*2+2)
- set(s,c"getCharacters:range:",msg(src,c"mutableBytes"),0,n)
  let out = msg(data,c"dataWithLength:",n*6+6)
  let map = msg(data,c"dataWithLength:",n*12+12)
  let r = Mac.fold(msg(src,c"bytes"),n,msg(out,c"mutableBytes"),n*3+3,msg(map,c"mutableBytes"),n*3+3)
@@ -119,52 +119,49 @@ priv fn fold_text(s:u64) -> u64 needs { Mac } {
  if r%2==1 { set(bag,c"addObject:",msg(Mac.cls(c"NSData"),c"dataWithBytes:length:",msg(map,c"bytes"),r/2*4)) }
  bag
 }
-// Background thread. A chunk owns its document and lets go of it before returning.
+// Background thread. The engine reads, and what it read is folded right here.
 priv fn read_chunk(me:u64,job:u64) needs { Mac } {
  let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
- let source = item(job,3)
- let d = if is_a(source,c"NSURL") { auto(msg(alloc(c"PDFDocument"),c"initWithURL:",source)) } else { source }
- let at = count_of(item(job,1))
+ let h = item(job,0)
+ let n = count_of(item(job,3))
+ let ask_for:Vec<u8> = []
+ put_word(mut ask_for,TEXTS.to_u64())
+ put_word(mut ask_for,count_of(item(job,2)))
+ put_word(mut ask_for,n)
+ let r:Vec<u8> = []
+ if hold_wire(h) { r=talk(h,ask_for); free_wire(h) }
  let texts = many()
- for i in at..at+count_of(item(job,2)) {
+ let at:u64 = 4
+ while count(texts)<n && at+4<=r.len() && word_of(r,0)==0 {
   let inner = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
-  let p = if d==source { item(d,i) } else if d!=0 { msg(d,c"pageAtIndex:",i) } else { 0 }
-  set(texts,c"addObject:",if p==0 { msg(Mac.cls(c"NSNull"),c"null") } else { fold_text(msg(p,c"string")) })
+  let len = word_of(r,at)*2
+  if at+4+len>r.len() { set(inner,c"drain"); break }
+  set(texts,c"addObject:",fold_bytes(data_of(r[at+4..at+4+len])))
+  at+=4+(len+3)/4*4
   set(inner,c"drain")
  }
- let done = many()
- set(done,c"addObject:",job)
- set(done,c"addObject:",texts)
- set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"readDone:"),done,0)
+ set(job,c"addObject:",texts)
+ set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"readDone:"),job,0)
  set(pool,c"drain")
 }
-// Text arrives in file order. If pages have moved since the file was opened, `order` remembers it.
-priv fn read_done(done:u64) needs { Mac } {
- let job = item(done,0)
- if !yes(item(job,0),c"isEqual:",get(c"edition")) { return }
- let at = count_of(item(job,1))
- let texts = item(done,1)
- for j in 0..count(texts) {
-  let p = if get(c"order")!=0 { if at+j<count(get(c"order")) { item(get(c"order"),at+j) } else { 0u64 } } else { page_at(at+j) }
-  // The file may have moved since it was opened. Those pages are read from the open document instead.
-  if p!=0 && !is_a(item(texts,j),c"NSNull") { pin(p,c"folded",item(texts,j)) }
- }
- keep(c"read",number(count_of(get(c"read"))+count(texts)))
+// Text arrives in the order of the file, whatever has happened to the pages since. A bite that brought the engine
+// down is given up, so that searching goes on without it.
+priv fn read_done(job:u64) needs { Mac } {
+ if item(job,0)!=engine() || !yes(item(job,1),c"isEqual:",get(c"edition")) { return }
+ let at = count_of(item(job,2))
+ let n = count_of(item(job,3))
+ let texts = item(job,4)
+ for j in 0..n { let p = item(born(),at+j); if j<count(texts) { pin(p,c"folded",item(texts,j)) } else if pinned(p,c"folded")==0 { pin(p,c"folded",fold_text(ns(c""))) } }
+ let down = count(texts)<n && pinned(engine(),c"broken")!=0
+ keep(c"read",number(count_of(get(c"read"))+n))
+ if down { let _ = revive(); return }
  // Counting is spaced out while pages pour in. The first match and the final number never wait for that.
  if finding() {
   forget(c"recount:",0)
   if all_read() || match_in_reach() || Mac.now()-scalar_of(get(c"counted"))>0.06 { recount() } else { after(0.06,c"recount:",0) }
  }
 }
-priv fn original() -> u64 needs { Mac } { if get(c"order")!=0 { count(get(c"order")) } else { pages() } }
-priv fn all_read() -> bool needs { Mac } { count_of(get(c"read"))>=original() }
-// Called before the page order changes for the first time.
-priv fn remember_order() needs { Mac } {
- if get(c"order")!=0 { return }
- let list = many()
- for i in 0..pages() { set(list,c"addObject:",page_at(i)) }
- keep(c"order",list)
-}
+priv fn all_read() -> bool needs { Mac } { count_of(get(c"read"))>=count(born()) }
 // Nothing is shown yet. Go on from where the last look ended, page after page, until one of them has a match or
 // has not been read. Every page is looked at once, however many times new ones arrive.
 priv fn match_in_reach() -> bool needs { Mac } {
@@ -227,7 +224,7 @@ priv fn recount() needs { Mac } {
    if bag==0 {
     // A page made while the document was open, such as a duplicate, has no text yet.
     if !live { gap=std.num.min(gap,onward(i,from,total)); continue }
-    bag=fold_text(msg(p,c"string"))
+    bag=fold_text(page_text(p))
     pin(p,c"folded",bag)
    }
    let text = item(bag,0)
@@ -248,7 +245,7 @@ priv fn recount() needs { Mac } {
   while i<found && peek_hit(i,0)==was_page && peek_hit(i,1)!=was_at { i+=1 }
   if i<found { keep(c"hit",number(i)) } else { keep(c"hit",0) }
  }
- if get(c"hit")==0 && found>0 && finding() && onward(peek_hit(nearest(),0),from,total)<gap { show_hit(nearest()) } else { tell(); paint_hits() }
+ if get(c"hit")==0 && found>0 && finding() && onward(peek_hit(nearest(),0),from,total)<gap { show_hit(nearest()) } else { tell(); wash_all() }
 }
 priv fn tell() needs { Mac } {
  let n = hits_count()
@@ -262,25 +259,25 @@ priv fn tell() needs { Mac } {
  enable(get(c"findBack"),n>0)
  enable(get(c"findNext"),n>0)
 }
-priv fn selection_at(i:u64) -> u64 needs { Mac } {
- let p = page_at(peek_hit(i,0))
- if p==0 { return 0 }
- msg(p,c"selectionForRange:",peek_hit(i,1),peek_hit(i,2))
-}
+// A match as a piece of text, the way chosen words are kept.
+priv fn match_at(i:u64) -> u64 needs { Mac } { let p = page_at(peek_hit(i,0)); if p==0 { 0 } else { piece(p,peek_hit(i,1),peek_hit(i,2)) } }
 priv fn show_hit(i:u64) needs { Mac } {
  if i>=hits_count() { return }
- let s = selection_at(i)
+ let s = match_at(i)
  keep(c"hit",number(i))
  keep(c"match",s)
- if s!=0 {
-  let p = page_at(peek_hit(i,0))
-  let r = seat_of(Mac.rect(s,Mac.sel(c"boundsForPage:"),p),p)
-  let view_h = bounds_of(root()).h
+ let lines = if s!=0 { piece_lines(s) } else { [] }
+ if !lines.is_empty() {
+  let p = item(s,0)
+  let about = hull(lines)
+  let elsewhere = single() && index_of(p)!=solo()
+  let r = seat_of(about,p)
+  let room = bounds_of(root())
   // Scroll only when the match is hidden by an edge or a card, and then give it some context above.
-  if r.y<TOP+44.0 || r.y+r.h>view_h-FOOT { bring(p,Mac.rect(s,Mac.sel(c"boundsForPage:"),p),0.36) }
+  if elsewhere || r.y<TOP+44.0 || r.y+r.h>room.h-FOOT || r.x<paper_left() || r.x+r.w>room.w { bring(p,about,0.36) }
  }
  tell()
- paint_hits()
+ wash_all()
 }
 priv fn step_hit(back:bool) needs { Mac } {
  if length(msg(get(c"query"),c"stringValue"))==0 { find_open(0); return }
@@ -291,31 +288,7 @@ priv fn step_hit(back:bool) needs { Mac } {
  let i = count_of(get(c"hit"))
  show_hit(if back { (i+n-1)%n } else { (i+1)%n })
 }
-// Only pages on screen carry marks. Everything else is a number in a buffer.
-priv fn paint_hits() needs { Mac } {
- if !finding() { return }
- let shown = many()
- let n = hits_count()
- if n>0 {
-  let visible = msg(pdf(),c"visiblePages")
-  let current = if get(c"hit")==0 { n } else { count_of(get(c"hit")) }
-  for j in 0..count(visible) {
-   let i = msg(doc(),c"indexForPage:",item(visible,j))
-   let k = Mac.seek(msg(get(c"hits"),c"bytes"),n*3,i)
-   let budget:u64 = 400
-   while k<n && budget>0 && peek_hit(k,0)==i {
-    let s = selection_at(k)
-    if s!=0 {
-     set(s,c"setColor:",color(on_paper(if k==current { CURRENT } else { FOUND })))
-     set(shown,c"addObject:",s)
-    }
-    k+=1
-    budget-=1
-   }
-  }
- }
- set(pdf(),c"setHighlightedSelections:",if count(shown)>0 { shown } else { 0u64 })
-}
+
 test "the nearest match is counted forward and round the end" {
  assert onward(0,0,400)==0 && onward(48,0,400)==48
  assert onward(10,120,400)==290 && onward(120,120,400)==0
@@ -328,7 +301,7 @@ test "every page is read once, the near ones first and in small bites" {
   let seen:u64 = 0
   for i in 0..list.len() {
    let b = list[i]
-   assert b.len>0 && b.at+b.len<=n && b.len<=(if i<4 { BITE } else { CHUNK })
+   assert b.len>0 && b.at+b.len<=n && b.len<=(if i==0 { BITE } else { CHUNK })
    // Each one goes on where the last one ended.
    assert b.at==((if from<n { from } else { 0 })+seen)%n
    seen+=b.len

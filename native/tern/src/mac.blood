@@ -1,5 +1,5 @@
 namespace tern
-// Every crossing into AppKit, PDFKit, Core Animation and Core Graphics goes through this file.
+// Every crossing into AppKit, Core Animation, Core Graphics and the kernel goes through this file.
 @repr(C) @derive(Copy)
 priv struct Box { x:f64, y:f64, w:f64, h:f64 }
 @repr(C) @derive(Copy)
@@ -45,6 +45,30 @@ priv extern service Mac {
  fn stop(n:i32) = "exit"
  fn alarm(seconds:u32) -> u32 = "alarm"
  fn drivers() -> u64 = "MTLCopyAllDevices"
+ // The wire to the engine: two pipes and a piece of shared memory. Every number after `how` is padding, because the
+ // last one has to travel on the stack.
+ fn share(name:u64,how:u64,a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,mode:u64) -> i32 = "shm_open"
+ fn unshare(name:u64) -> i32 = "shm_unlink"
+ fn stretch(fd:i32,n:i64) -> i32 = "ftruncate"
+ fn map(at:u64,n:u64,prot:i32,how:i32,fd:i32,off:i64) -> u64 = "mmap"
+ fn unmap(at:u64,n:u64) -> i32 = "munmap"
+ fn shut(fd:i32) -> i32 = "close"
+ fn pour(fd:i32,b:[u8]) -> i64 = "write"
+ fn drink(fd:i32,mut b:[u8]) -> i64 = "read"
+ fn copy(to:u64,from:u64,n:u64) -> u64 = "memcpy"
+ fn hush(kind:i32,how:u64) -> u64 = "signal"
+ fn from_bytes(o:u64,s:u64,b:[u8]) -> u64 = "objc_msgSend"
+ fn into_bytes(o:u64,s:u64,mut b:[u8]) = "objc_msgSend"
+ fn from_units(o:u64,s:u64,b:[u16]) -> u64 = "objc_msgSend"
+ fn part(o:u64,s:u64,move r:Span) -> u64 = "objc_msgSend"
+ fn space_named(name:u64) -> u64 = "CGColorSpaceCreateWithName"
+ fn space_plist(s:u64) -> u64 = "CGColorSpaceCopyPropertyList"
+ fn supply(d:u64) -> u64 = "CGDataProviderCreateWithCFData"
+ fn image(w:u64,h:u64,bits:u64,each:u64,row:u64,space:u64,info:u64,from:u64,decode:u64,smooth:u64,intent:u64) -> u64 = "CGImageCreate"
+ fn pen_image(c:u64,move r:Box,i:u64) = "CGContextDrawImage"
+ fn pen_turn(c:u64,angle:f64) = "CGContextRotateCTM"
+ fn path_rect(p:u64,t:u64,move r:Box) = "CGPathAddRect"
+ fn same_tone(a:u64,b:u64) -> u8 = "CGColorEqualToColor"
  fn log(a:std.ffi.CStr) -> i32 = "puts"
  fn print(o:u64) = "CFShow"
  fn announce(o:u64,name:u64,info:u64) = "NSAccessibilityPostNotificationWithUserInfo"
@@ -77,11 +101,18 @@ priv extern service Mac {
  fn image_width(i:u64) -> u64 = "CGImageGetWidth"
  fn image_height(i:u64) -> u64 = "CGImageGetHeight"
  fn matrix(o:u64,s:u64,move value:Matrix) -> u64 = "objc_msgSend"
+ fn spoken(o:u64,s:u64,role:u64,move r:Box,label:u64,parent:u64) -> u64 = "objc_msgSend"
  // The text kernels, handed raw buffers. See text.blood.
  fn fold(src:u64,n:u64,out:u64,room:u64,map:u64,places:u64) -> u64 = "tern_fold"
  fn collect(hay:u64,n:u64,needle:u64,m:u64,map:u64,places:u64,page:u64,out:u64,room:u64) -> u64 = "tern_collect"
  fn seek(hits:u64,n:u64,page:u64) -> u64 = "tern_seek"
  fn peek(from:u64,n:u64,i:u64) -> u64 = "tern_peek"
+ // Where the pages stand. See paper.blood.
+ fn lay(sizes:u64,n:u64,style:u64,scale:f64,px:f64,gap:f64,solo:u64,out:u64,room:u64) = "tern_lay"
+ fn seat_at(out:u64,n:u64,i:u64) -> Box = "tern_seat"
+ fn seen(out:u64,n:u64,top:f64,foot:f64) -> Span = "tern_seen"
+ fn closest(out:u64,n:u64,x:f64,y:f64) -> u64 = "tern_closest"
+ fn put(to:u64,n:u64,i:u64,v:f64) = "tern_put"
  // Method bodies implemented in Blood, one per calling shape.
  @c_symbol("tern_action") fn action() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
  fn add(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64) -> ()>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
@@ -94,10 +125,15 @@ priv extern service Mac {
  fn add_ghost(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Point) -> u64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
  @c_symbol("tern_measure") fn measure() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> f64>
  fn add_measure(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64,u64) -> f64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
- @c_symbol("tern_draw") fn draw() -> std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>
- fn add_draw(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64,u64) -> ()>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
  @c_symbol("tern_rest") fn rest() -> std.ffi.CFn<fn(u64,u64,move Box) -> Box>
- fn swap_rest(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Box) -> Box>,enc:std.ffi.CStr) -> u64 = "class_replaceMethod"
+ fn add_rest(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Box) -> Box>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ // Printing: a sheet draws itself, says how many there are and where each one is.
+ @c_symbol("tern_draw") fn draw() -> std.ffi.CFn<fn(u64,u64,move Box) -> ()>
+ fn add_draw(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,move Box) -> ()>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_range") fn range() -> std.ffi.CFn<fn(u64,u64,u64) -> u64>
+ fn add_range(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64) -> u64>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
+ @c_symbol("tern_leaf") fn leaf() -> std.ffi.CFn<fn(u64,u64,u64) -> Box>
+ fn add_leaf(cls:u64,sel:u64,imp:std.ffi.CFn<fn(u64,u64,u64) -> Box>,enc:std.ffi.CStr) -> u8 = "class_addMethod"
  @c_symbol("tern_work") fn work() -> std.ffi.CFn<fn(u64,u64,u64) -> ()>
 }
 priv fn msg(o:u64,s:std.ffi.CStr,a:u64=0,b:u64=0,c:u64=0,d:u64=0) -> u64 needs { Mac } { Mac.send(o,Mac.sel(s),a,b,c,d) }

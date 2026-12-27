@@ -1,0 +1,10 @@
+Package {
+ name: "engine"
+ version: "0.5.0"
+ entry: "engine.main"
+ deps: [Dep { name: "image", source: .Blood }]
+ ffi: Ffi {
+  symbols: ["CFDataCreate", "CFDataGetLength", "CFDataGetBytes", "CFRelease", "CGImage*", "CGDataProviderCopyData", "shm_open", "CFDataGetBytePtr", "mmap", "alarm", "engine_pour", "engine_peek"]
+  macos: Link { frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO"] }
+ }
+}

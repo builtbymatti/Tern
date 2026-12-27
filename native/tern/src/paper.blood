@@ -1,0 +1,772 @@
+namespace tern
+// The document as Tern sees it. A page remembers which page of the file it is, how far it was turned and what was
+// written on it, so moving, copying and deleting pages is a matter of one list, and the file itself is never
+// touched. The engine draws and reads; it knows nothing of the window.
+priv const NOWHERE:u64 = 0x7fffffffffffffff
+priv fn doc() -> u64 needs { Mac } { get(c"doc") }
+priv fn engine() -> u64 needs { Mac } { pinned(doc(),c"engine") }
+priv fn leaves() -> u64 needs { Mac } { pinned(doc(),c"leaves") }
+// The pages in the order of the file, whatever has happened since.
+priv fn born() -> u64 needs { Mac } { pinned(doc(),c"born") }
+priv fn pages() -> u64 needs { Mac } { count(leaves()) }
+priv fn page_at(i:u64) -> u64 needs { Mac } { let l = leaves(); if i<count(l) { item(l,i) } else { 0 } }
+priv fn index_of(p:u64) -> u64 needs { Mac } { if p==0 || doc()==0 { NOWHERE } else { msg(leaves(),c"indexOfObjectIdenticalTo:",p) } }
+priv fn page() -> u64 needs { Mac } { let p = get(c"contextPage"); if p!=0 { p } else { page_at(here()) } }
+// What the engine said when it opened the file, word by word: how it went, how many pages, what the author allows,
+// whether it is locked and whether it had to be mended. Then the crop box and the turn of every page.
+priv fn fact(i:u64) -> u64 needs { Mac } { let d = pinned(doc(),c"facts"); if d==0 { 0 } else { Mac.peek(msg(d,c"bytes"),length(d)/4,i) } }
+priv fn fact_real(i:u64) -> f64 needs { Mac } { std.f32.from_bits(fact(i).to_u32()).to_f64() }
+priv const PRINTING:u64 = 4
+priv const COPYING:u64 = 16
+priv const WRITING:u64 = 32
+priv const ARRANGING:u64 = 1024
+priv fn allows(right:u64) -> bool needs { Mac } { fact(2)&right!=0 }
+priv fn source_of(p:u64) -> u64 needs { Mac } { count_of(pinned(p,c"from")) }
+// The page as its author laid it out, in its own space: points, and y runs up.
+priv fn crop_of(p:u64) -> Box needs { Mac } {
+ let k = 5+source_of(p)*5
+ let x = fact_real(k)
+ let y = fact_real(k+1)
+ box(x,y,fact_real(k+2)-x,fact_real(k+3)-y)
+}
+priv fn turn_of(p:u64) -> u64 needs { Mac } { let t = pinned(p,c"turn"); if t!=0 { count_of(t) } else { fact(5+source_of(p)*5+4) } }
+// How large it is once it has been turned.
+priv fn page_size(p:u64) -> Point needs { Mac } { let r = crop_of(p); if turn_of(p)%180==0 { Point{x:r.w,y:r.h} } else { Point{x:r.h,y:r.w} } }
+priv fn new_page(from:u64) -> u64 needs { Mac } { let p = fresh(c"NSObject"); pin(p,c"from",number(from)); p }
+priv fn doc_make(h:u64,facts:[u8],url:u64,secret:u64) -> u64 needs { Mac } {
+ let d = fresh(c"NSObject")
+ let list = many()
+ for i in 0..word_of(facts,4) { set(list,c"addObject:",new_page(i)) }
+ pin(d,c"facts",data_of(facts))
+ pin(d,c"engine",h)
+ pin(d,c"url",url)
+ pin(d,c"secret",secret)
+ pin(d,c"leaves",list)
+ pin(d,c"born",auto(msg(list,c"copy")))
+ d
+}
+// A second sheet of the same page. What is written on one stays off the other, so every mark is copied as well.
+priv fn page_twin(p:u64) -> u64 needs { Mac } {
+ let _ = letters_now(p)
+ let q = new_page(source_of(p))
+ for k in [c"turn",c"folded",c"units",c"signs",c"links",c"changes"] { pin(q,k,pinned(p,k)) }
+ let was = pinned(p,c"born")
+ let now = pinned(p,c"marks")
+ if now==0 { return q }
+ let was2 = many()
+ let now2 = many()
+ for i in 0..count(was) { let a = item(was,i); let b = mark_twin(a); set(was2,c"addObject:",b); if yes(now,c"containsObject:",a) { set(now2,c"addObject:",b) } }
+ for i in 0..count(now) { let a = item(now,i); if pinned(a,c"spot")==0 { set(now2,c"addObject:",mark_twin(a)) } }
+ pin(q,c"born",was2)
+ pin(q,c"marks",now2)
+ q
+}
+// Between a page's own space and the desk. `f` is where the sheet lies, `turn` how it was turned, clockwise.
+priv fn onto_sheet(r:Box,crop:Box,turn:u64,f:Box) -> Box {
+ let x0 = (r.x-crop.x)/crop.w
+ let x1 = (r.x+r.w-crop.x)/crop.w
+ let y0 = 1.0-(r.y+r.h-crop.y)/crop.h
+ let y1 = 1.0-(r.y-crop.y)/crop.h
+ let (a,b,c,d) = match turn { 90 => (1.0-y1,x0,1.0-y0,x1), 180 => (1.0-x1,1.0-y1,1.0-x0,1.0-y0), 270 => (y0,1.0-x1,y1,1.0-x0), _ => (x0,y0,x1,y1) }
+ box(f.x+a*f.w,f.y+b*f.h,(c-a)*f.w,(d-b)*f.h)
+}
+priv fn off_sheet(q:Point,crop:Box,turn:u64,f:Box) -> Point {
+ let a = (q.x-f.x)/f.w
+ let b = (q.y-f.y)/f.h
+ let (x,y) = match turn { 90 => (b,1.0-a), 180 => (1.0-a,1.0-b), 270 => (1.0-b,a), _ => (a,b) }
+ Point{x:crop.x+x*crop.w,y:crop.y+(1.0-y)*crop.h}
+}
+// Where every sheet lies at this size, in points, on whole pixels. Continuous: one below the other. Single: each in
+// the same place, and only one is shown. Double: in pairs along a spine. The first four numbers are the whole desk.
+priv const AIR:f64 = 12.0
+priv fn lay(sizes:[f64],style:u64,scale:f64,px:f64,gap:f64,solo:u64,mut out:[f64]) {
+ let n = sizes.len()/2
+ if out.len()<n*4+4 || n==0 { return }
+ let widest:f64 = 0.0
+ for i in 0..n { widest=high(widest,(sizes[i*2]*scale*px).round()/px) }
+ let y:f64 = 0.0
+ let i:u64 = 0
+ while i<n {
+  let pair = if style==2 && i+1<n { 2u64 } else { 1 }
+  let tall:f64 = 0.0
+  for j in i..i+pair { tall=high(tall,high((sizes[j*2+1]*scale*px).round(),1.0)/px) }
+  for j in i..i+pair {
+   let w = high((sizes[j*2]*scale*px).round(),1.0)/px
+   let h = high((sizes[j*2+1]*scale*px).round(),1.0)/px
+   let x = if style==2 { if j==i { widest-w } else { widest+gap } } else if style==1 { 0.0 } else { (widest-w)/2.0 }
+   let k = j*4+4
+   out[k]=AIR+(x*px).floor()/px
+   out[k+1]=(y+(((tall-h)/2.0)*px).floor()/px)
+   out[k+2]=w
+   out[k+3]=h
+  }
+  if style!=1 { y+=tall+gap }
+  i+=pair
+ }
+ let one = std.num.min(solo,n-1)*4+4
+ out[0]=0.0
+ out[1]=0.0
+ out[2]=AIR*2.0+(if style==1 { out[one+2] } else if style==2 { widest*2.0+gap } else { widest })
+ out[3]=if style==1 { out[one+3] } else { y-gap }
+}
+priv fn entry_in(all:[f64],e:u64) -> Box { if e>=all.len()/4 { box(0.0,0.0,0.0,0.0) } else { let k = e*4; box(all[k],all[k+1],all[k+2],all[k+3]) } }
+priv fn seat_in(all:[f64],i:u64) -> Box { entry_in(all,i+1) }
+// The sheets that touch a strip of the desk.
+priv fn seen_in(all:[f64],top:f64,foot:f64) -> Span {
+ let n = all.len()/4
+ let a:u64 = 1
+ while a<n && all[a*4+1]+all[a*4+3]<=top { a+=1 }
+ let b = a
+ while b<n && all[b*4+1]<foot { b+=1 }
+ Span{at:a-1,len:b-a}
+}
+priv fn closest_in(all:[f64],x:f64,y:f64) -> u64 {
+ let best:u64 = 0
+ let far:f64 = 1.0e300
+ for i in 1..std.num.max(all.len()/4,1) {
+  let r = seat_in(all,i-1)
+  let dx = high(high(r.x-x,x-r.x-r.w),0.0)
+  let dy = high(high(r.y-y,y-r.y-r.h),0.0)
+  let d = dx*dx+dy*dy
+  if d<far { far=d; best=i-1 }
+ }
+ best
+}
+@c_fn("tern_lay") pub fn c_lay(sizes:[f64],style:u64,scale:f64,px:f64,gap:f64,solo:u64,mut out:[f64]) { lay(sizes,style,scale,px,gap,solo,mut out) }
+@c_fn("tern_seat") pub fn c_seat(all:[f64],e:u64) -> Box { entry_in(all,e) }
+@c_fn("tern_seen") pub fn c_seen(all:[f64],top:f64,foot:f64) -> Span { seen_in(all,top,foot) }
+@c_fn("tern_closest") pub fn c_closest(all:[f64],x:f64,y:f64) -> u64 { closest_in(all,x,y) }
+@c_fn("tern_put") pub fn c_put(mut to:[f64],i:u64,v:f64) { if i<to.len() { to[i]=v } }
+priv fn scale_now() -> f64 needs { Mac } { let s = get(c"scale"); if s==0 { 1.0 } else { scalar_of(s) } }
+priv fn density() -> f64 needs { Mac } { let d = real(win(),c"backingScaleFactor"); if d>=1.0 { d } else { 2.0 } }
+priv fn solo() -> u64 needs { Mac } { count_of(get(c"solo")) }
+priv fn single() -> bool needs { Mac } { pref(c"Layout")==1 }
+priv fn page_gap() -> f64 needs { Mac } { if pref(c"Compact")==0 { 12.0 } else { 1.0 } }
+priv fn widest() -> f64 needs { Mac } { let _ = page_sizes(); scalar_of(pinned(doc(),c"widest")) }
+priv fn page_sizes() -> u64 needs { Mac } {
+ let known = pinned(doc(),c"sizes")
+ if known!=0 { return known }
+ let n = pages()
+ let d = msg(Mac.cls(c"NSMutableData"),c"dataWithLength:",n*16)
+ let at = msg(d,c"mutableBytes")
+ let wide:f64 = 1.0
+ for i in 0..n { let s = page_size(page_at(i)); wide=high(wide,s.x); Mac.put(at,n*2,i*2,s.x); Mac.put(at,n*2,i*2+1,s.y) }
+ pin(doc(),c"sizes",d)
+ pin(doc(),c"widest",scalar(wide))
+ d
+}
+// Puts every sheet where it belongs at the current size. The numbers come first, the layers after them.
+priv fn relay() needs { Mac } {
+ let n = pages()
+ if n==0 || sheets()==0 { return }
+ if solo()>=n { keep(c"solo",number(n-1)) }
+ let sizes = page_sizes()
+ let all = msg(Mac.cls(c"NSMutableData"),c"dataWithLength:",(n+1)*32)
+ Mac.lay(msg(sizes,c"bytes"),n*2,pref(c"Layout"),scale_now(),density(),page_gap(),solo(),msg(all,c"mutableBytes"),n*4+4)
+ keep(c"seats",all)
+ let r = desk_size()
+ let old = frame_of(sheets())
+ if old.w!=r.w || old.h!=r.h { place(sheets(),box(0.0,0.0,r.w,r.h)) }
+}
+priv fn desk_size() -> Box needs { Mac } { let d = get(c"seats"); if d==0 { box(0.0,0.0,0.0,0.0) } else { Mac.seat_at(msg(d,c"bytes"),length(d)/8,0) } }
+priv fn seat_on(i:u64) -> Box needs { Mac } { let d = get(c"seats"); if d==0 || i>=pages() { box(0.0,0.0,0.0,0.0) } else { Mac.seat_at(msg(d,c"bytes"),length(d)/8,i+1) } }
+priv fn page_near(q:Point) -> u64 needs { Mac } { if single() { return solo() }; let d = get(c"seats"); if d==0 { 0 } else { Mac.closest(msg(d,c"bytes"),length(d)/8,q.x,q.y) } }
+priv fn pages_seen(top:f64,foot:f64) -> Span needs { Mac } {
+ if single() { return Span{at:solo(),len:1} }
+ let d = get(c"seats")
+ if d==0 { Span{at:0,len:0} } else { Mac.seen(msg(d,c"bytes"),length(d)/8,top,foot) }
+}
+// The paper view: a scroll view with a desk in it. The sheets on the desk are layers, and only those on screen and
+// their neighbours exist.
+priv fn make_paper(r:Box) needs { Mac } {
+ let v = view(root(),c"TernPaper",r)
+ keep(c"reader",v)
+ let scroll = view(v,c"NSScrollView",box(0.0,0.0,r.w,r.h))
+ set(scroll,c"setAutoresizingMask:",18)
+ let c = auto(Mac.frame(alloc(c"TernClip"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,r.w,r.h),0,0,0))
+ set(scroll,c"setContentView:",c)
+ let desk = auto(Mac.frame(alloc(c"TernCanvas"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,10.0,10.0),0,0,0))
+ set(desk,c"setWantsLayer:",1)
+ set(scroll,c"setDocumentView:",desk)
+ bare(scroll)
+ set(c,c"setDrawsBackground:",0)
+ inset(scroll,0.0,0.0)
+ keep(c"scroll",scroll)
+ keep(c"canvas",desk)
+ keep(c"live",many())
+ // Mouse moved, entered, cursor, only in the key window, over whatever is visible.
+ let area = auto(Mac.frame(alloc(c"NSTrackingArea"),Mac.sel(c"initWithRect:options:owner:userInfo:"),box(0.0,0.0,0.0,0.0),547,desk,0))
+ set(desk,c"addTrackingArea:",area)
+ set(c,c"setPostsBoundsChangedNotifications:",1)
+ listen(c,c"NSViewBoundsDidChangeNotification",c"scrolled:")
+}
+// Up to this many pixels a page is one picture. Beyond it the page keeps a coarse one, and the part on screen gets
+// its own at full sharpness.
+priv const WHOLE:f64 = 10000000.0
+priv const COARSE:f64 = 2500000.0
+priv const CLOSE_UP:f64 = 16000000.0
+priv fn leaf_make(p:u64) -> u64 needs { Mac } {
+ let l = slab(layer(sheets()),box(0.0,0.0,1.0,1.0),color(PAPER),0.0)
+ for k in [c"pic",c"near"] {
+  let pic = slab(l,box(0.0,0.0,1.0,1.0),0,0.0)
+  set(pic,c"setOpaque:",1)
+  set(pic,c"setHidden:",1)
+  pin(l,k,pic)
+ }
+ pin(p,c"leaf",l)
+ set(get(c"live"),c"addObject:",p)
+ // The small sheet beside it is better than white while the page is being drawn.
+ let small = msg(get(c"thumbs"),c"objectForKey:",p)
+ if small!=0 { set(pinned(l,c"pic"),c"setContents:",small); set(pinned(l,c"pic"),c"setHidden:",0) }
+ l
+}
+priv fn leaf_drop(p:u64) needs { Mac } {
+ let l = pinned(p,c"leaf")
+ if l==0 { return }
+ for k in [c"next0",c"next1"] { set(pinned(l,k),c"cancel"); if yes(pinned(l,k),c"isExecuting") { shelve() } }
+ set(l,c"removeFromSuperlayer")
+ pin(p,c"leaf",0)
+}
+priv fn leaves_drop() needs { Mac } {
+ let live = get(c"live")
+ still()
+ for i in 0..count(live) { leaf_drop(item(live,i)) }
+ settle()
+ set(live,c"removeAllObjects")
+}
+// By day a sheet's shadow is softer than by night.
+priv fn leaves_shade() needs { Mac } {
+ let live = get(c"live")
+ still()
+ for i in 0..count(live) { let l = pinned(item(live,i),c"leaf"); Mac.small(l,Mac.sel(c"setShadowOpacity:"),if dark() { 0.5 } else { 0.15 }) }
+ settle()
+}
+priv fn paint_pages() needs { Mac } {
+ if doc()==0 || get(c"seats")==0 { return }
+ let b = bounds_of(clip())
+ if b.h<=0.0 { return }
+ // A little more than half a screen is kept ready on either side.
+ let near = pages_seen(b.y-b.h*0.6,b.y+b.h*1.6)
+ let live = get(c"live")
+ still()
+ let j = count(live)
+ while j>0 {
+  j-=1
+  let p = item(live,j)
+  let i = index_of(p)
+  if i<near.at || i>=near.at+near.len { leaf_drop(p); set(live,c"removeObjectAtIndex:",j) }
+ }
+ // What is on screen is asked for first, and of that the page that shows the most.
+ let most:f64 = 0.0
+ let main_one = near.at
+ for i in near.at..near.at+near.len { let r = seat_on(i); let h = low(r.y+r.h,b.y+b.h)-high(r.y,b.y); if h>most { most=h; main_one=i } }
+ for pass in 0..3u64 {
+  for i in near.at..near.at+near.len {
+   let r = seat_on(i)
+   let on = r.y<b.y+b.h && r.y+r.h>b.y
+   if pass==(if i==main_one { 0 } else if on { 1 } else { 2 }) { leaf_set(page_at(i),r,b,on) }
+  }
+ }
+ settle()
+}
+priv fn leaf_set(p:u64,r:Box,b:Box,on:bool) needs { Mac } {
+ let l = pinned(p,c"leaf")
+ let fresh_one = l==0
+ if fresh_one { l=leaf_make(p) }
+ let old = Mac.rect(l,Mac.sel(c"frame"),0)
+ let sized = old.w!=r.w || old.h!=r.h
+ if sized || old.x!=r.x || old.y!=r.y {
+  set_box(l,c"setFrame:",r)
+  if sized {
+   set_box(pinned(l,c"pic"),c"setFrame:",box(0.0,0.0,r.w,r.h))
+   near_place(l,r)
+   cast(l,box(0.0,0.0,r.w,r.h),0.0,7.0,2.0,if dark() { 0.5 } else { 0.15 })
+  }
+ }
+ if sized || fresh_one { washes(p) }
+ let px = density()
+ let fw = high((r.w*px).round(),1.0)
+ let fh = high((r.h*px).round(),1.0)
+ let area = fw*fh
+ let k = if area<=WHOLE { 1.0 } else { std.f64.sqrt(COARSE/area) }
+ let w = high((fw*k).round(),1.0).to_u64()
+ let h = high((fh*k).round(),1.0).to_u64()
+ let key = (count_of(pinned(p,c"rev"))<<40)+(w<<20)+h
+ let whole = box(0.0,0.0,w.to_f64(),h.to_f64())
+ let wanted = count_of(pinned(l,c"key"))!=key && count_of(pinned(l,c"key0"))!=key && pinned(p,c"lost")==0
+ // The part on screen, in pixels of the page.
+ let x0 = high((b.x-r.x)*px,0.0)
+ let y0 = high((b.y-r.y)*px,0.0)
+ let seen = box(x0,y0,low((b.x+b.w-r.x)*px,fw)-x0,low((b.y+b.h-r.y)*px,fh)-y0)
+ let shows = on && seen.w>=1.0 && seen.h>=1.0
+ if area<=WHOLE {
+  // Where drawing takes long, what can be seen of a page comes before the rest of it.
+  let pace = pinned(engine(),c"pace")
+  let slow = shows && seen.w*seen.h<area*0.8 && (pace==0 || area/1.0e6*scalar_of(pace)>SLOW)
+  if count_of(pinned(l,c"key"))==key { near_off(l) } else if slow { close_up(p,l,fw,fh,seen,0.0) }
+  if wanted { order_drawing(p,l,0,key,w,h,whole,on && !slow) }
+  return
+ }
+ // The coarse one waits as long as there is anything to look at.
+ let bare_page = msg(pinned(l,c"pic"),c"contents")==0
+ if wanted && (bare_page || !shows) { order_drawing(p,l,0,key,w,h,whole,on) }
+ if shows { close_up(p,l,fw,fh,seen,hold((std.f64.sqrt(CLOSE_UP/(seen.w*seen.h))-1.0)/2.0,0.0,0.3)) }
+ if wanted && !bare_page && shows { order_drawing(p,l,0,key,w,h,whole,false) }
+}
+// Milliseconds a page may take before its visible part is asked for on its own.
+priv const SLOW:f64 = 12.0
+priv const SHELVED:u64 = 10
+// The part on screen at full sharpness, and `grow` of its size more on every side.
+priv fn close_up(p:u64,l:u64,fw:f64,fh:f64,seen:Box,grow:f64) needs { Mac } {
+ let near_key = (count_of(pinned(p,c"rev"))<<40)+(fw.to_u64()<<20)+fh.to_u64()
+ for (mark,part) in [(c"nearKey",c"nearPart"),(c"key1",c"part1")] { if count_of(pinned(l,mark))==near_key && covers(Mac.rect(pinned(l,part),Mac.sel(c"rectValue"),0),seen) { return } }
+ let gx0 = high((seen.x-seen.w*grow).floor(),0.0)
+ let gy0 = high((seen.y-seen.h*grow).floor(),0.0)
+ let part = box(gx0,gy0,low((seen.x+seen.w*(1.0+grow)).ceil(),fw)-gx0,low((seen.y+seen.h*(1.0+grow)).ceil(),fh)-gy0)
+ if part.w*part.h>CLOSE_UP*1.4 || pinned(p,c"lost")!=0 { return }
+ order_drawing(p,l,1,near_key,fw.to_u64(),fh.to_u64(),part,true)
+}
+priv fn covers(a:Box,b:Box) -> bool { a.x<=b.x+0.01 && a.y<=b.y+0.01 && a.x+a.w>=b.x+b.w-0.01 && a.y+a.h>=b.y+b.h-0.01 }
+priv fn near_off(l:u64) needs { Mac } {
+ set(pinned(l,c"next1"),c"cancel")
+ set(pinned(l,c"near"),c"setHidden:",1)
+ set(pinned(l,c"near"),c"setContents:",0)
+ for k in [c"next1",c"key1",c"nearKey",c"nearPart",c"part1"] { pin(l,k,0) }
+}
+// The close-up keeps its place on the page, also while the page changes size under it.
+priv fn near_place(l:u64,r:Box) needs { Mac } {
+ if pinned(l,c"nearPart")==0 { return }
+ let s = Mac.rect(pinned(l,c"nearPart"),Mac.sel(c"rectValue"),0)
+ let key = count_of(pinned(l,c"nearKey"))
+ let fw = ((key>>20)&0xfffff).to_f64()
+ let fh = (key&0xfffff).to_f64()
+ set_box(pinned(l,c"near"),c"setFrame:",box(s.x/fw*r.w,s.y/fh*r.h,s.w/fw*r.w,s.h/fh*r.h))
+}
+priv fn rect_value(r:Box) -> u64 needs { Mac } { Mac.at_words(Mac.cls(c"NSValue"),Mac.sel(c"valueWithRect:"),r) }
+// How urgent it is: 8 for what is on screen, 4 for what is next to it, 0 for text, and IDLE for small pictures.
+priv const IDLE:u64 = 0xfffffffffffffffc
+priv fn errand(s:std.ffi.CStr,job:u64,urgency:u64) -> u64 needs { Mac } {
+ let op = auto(msg(alloc(c"NSInvocationOperation"),c"initWithTarget:selector:object:",ctl(),Mac.sel(s),job))
+ set(op,c"setQueuePriority:",urgency)
+ set(pinned(engine(),c"lane"),c"addOperation:",op)
+ op
+}
+// Takes the drawing in hand away from the engine. If it is wanted after all, it comes back as "shelved" and is asked for
+// again. Only worth it where drawing takes long.
+priv fn shelve() needs { Mac } { if scalar_of(pinned(engine(),c"pace"))>SLOW*2.5 { note(engine(),1) } }
+// Something on screen is needed: a drawing for next to the screen has to wait.
+priv fn go_first() needs { Mac } {
+ let live = get(c"live")
+ for i in 0..count(live) { let l = pinned(item(live,i),c"leaf"); for k in [c"next0",c"next1"] { let op = pinned(l,k); if op!=0 && pinned(op,c"ahead")!=0 && yes(op,c"isExecuting") { shelve() } } }
+}
+priv fn order_drawing(p:u64,l:u64,kind:u64,key:u64,fw:u64,fh:u64,part:Box,on:bool) needs { Mac } {
+ let (next,mark) = if kind==0 { (c"next0",c"key0") } else { (c"next1",c"key1") }
+ set(pinned(l,next),c"cancel")
+ let w = part.w.to_u64()
+ let h = part.h.to_u64()
+ let ask_for = draw_request(source_of(p),turn_of(p),fw,fh,part.x.to_u64(),part.y.to_u64(),w,h,bytes_of(pinned(p,c"changes")))
+ let job = many()
+ for o in [engine(),p,data_of(ask_for),number(kind),number(key),number(w),number(h),rect_value(part)] { set(job,c"addObject:",o) }
+ pin(l,mark,number(key))
+ if kind==1 { pin(l,c"part1",rect_value(part)) }
+ if on { go_first() }
+ let op = errand(c"sheet:",job,if on { 8 } else { 4 })
+ if !on { pin(op,c"ahead",number(1)) }
+ pin(l,next,op)
+}
+// Background thread. The pixels are copied while the wire is still held, because the next answer overwrites them.
+priv fn draw_sheet(me:u64,job:u64) needs { Mac } {
+ let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
+ let h = item(job,0)
+ if hold_wire(h) {
+  let t0 = Mac.now()
+  note(h,0)
+  let r = talk(h,bytes_of(item(job,2)))
+  // How long a million pixels take in this file, for whoever has to decide what comes first.
+  let big = (count_of(item(job,5))*count_of(item(job,6))).to_f64()/1.0e6
+  if r.len()>=4 && word_of(r,0)==SHELVED { pin(job,c"shelved",number(1)) } else if big>0.5 { pin(job,c"pace",scalar((Mac.now()-t0)*1000.0/big)) }
+  let s = if r.len()>=4 && word_of(r,0)==0 { surface_from(count_of(pinned(h,c"pane")),count_of(item(job,5)),count_of(item(job,6))) } else { 0 }
+  free_wire(h)
+  if s!=0 { set(job,c"addObject:",s) }
+  if r.is_empty() { set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"broke:"),job,0) }
+  else { set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"sheeted:"),job,0) }
+ }
+ set(pool,c"drain")
+}
+// A picture has arrived. Drawings come back in the order they were asked for, so whatever arrives is newer than
+// what is shown, even when the page has changed its size once more in the meantime.
+priv fn sheeted(job:u64) needs { Mac } {
+ let p = item(job,1)
+ let l = pinned(p,c"leaf")
+ if item(job,0)!=engine() || l==0 { return }
+ if pinned(job,c"shelved")!=0 {
+  let mark = if count_of(item(job,3))==0 { c"key0" } else { c"key1" }
+  if count_of(pinned(l,mark))==count_of(item(job,4)) { pin(l,mark,0); paint_pages() }
+  return
+ }
+ if count(job)<9 { pin(p,c"lost",number(1)); page_lost(p); return }
+ let kind = count_of(item(job,3))
+ if pinned(job,c"pace")!=0 { pin(engine(),c"pace",pinned(job,c"pace")) }
+ let pic = pinned(l,if kind==0 { c"pic" } else { c"near" })
+ still()
+ if kind==1 && pinned(l,c"key1")==0 { settle(); return }
+ set(pic,c"setContents:",item(job,8))
+ set(pic,c"setHidden:",0)
+ if kind==0 { pin(l,c"key",item(job,4)); if count_of(item(job,4))==count_of(pinned(l,c"nearKey")) { near_off(l) } } else { pin(l,c"nearKey",item(job,4)); pin(l,c"nearPart",item(job,7)); near_place(l,Mac.rect(l,Mac.sel(c"frame"),0)) }
+ settle()
+ if kind==0 && pinned(p,c"signs")==0 && pinned(p,c"asked")==0 { pin(p,c"asked",number(1)); let ask_for = many(); set(ask_for,c"addObject:",engine()); set(ask_for,c"addObject:",p); let _ = errand(c"letters:",ask_for,4) }
+}
+// The engine is gone. A new one opens the same file, and everything that was on its way is asked for again. A page
+// that brings it down twice is left white and says so.
+priv fn broke(job:u64) needs { Mac } {
+ let p = item(job,1)
+ if item(job,0)!=engine() { return }
+ let hurt = count_of(pinned(p,c"hurt"))+1
+ pin(p,c"hurt",number(hurt))
+ if hurt>1 { pin(p,c"lost",number(1)); page_lost(p) }
+ let _ = revive()
+}
+priv fn revive() -> bool needs { Mac } {
+ let d = doc()
+ engine_end(engine())
+ pin(d,c"engine",0)
+ let h = engine_take()
+ let facts = engine_open(h,msg(pinned(d,c"url"),c"path"),pinned(d,c"secret"))
+ if !yes(pinned(d,c"facts"),c"isEqualToData:",data_of(facts)) {
+  engine_back(h)
+  toast(c"The file is no longer where it was",c"",0)
+  return false
+ }
+ pin(d,c"engine",h)
+ engine_hatch()
+ let live = get(c"live")
+ for i in 0..count(live) { let l = pinned(item(live,i),c"leaf"); for k in [c"key0",c"key1",c"next0",c"next1",c"part1"] { pin(l,k,0) } }
+ for i in 0..count(born()) { pin(item(born(),i),c"asked",0) }
+ paint_pages()
+ rail_fill(false)
+ index_feed()
+ true
+}
+priv fn page_lost(p:u64) needs { Mac } {
+ let l = pinned(p,c"leaf")
+ if l==0 || pinned(l,c"sorry")!=0 { return }
+ let t = msg(Mac.cls(c"CATextLayer"),c"layer")
+ let text = ns(c"This page could not be drawn")
+ let r = Mac.rect(l,Mac.sel(c"bounds"),0)
+ set(t,c"setString:",text)
+ set(t,c"setFont:",font(14.0,5))
+ set_real(t,c"setFontSize:",14.0)
+ set(t,c"setForegroundColor:",cg(color(COAL,SOFT)))
+ set_real(t,c"setContentsScale:",density())
+ set(t,c"setAlignmentMode:",ns(c"center"))
+ set_box(t,c"setFrame:",box(0.0,(r.h/2.0-10.0).round(),r.w,20.0))
+ set(l,c"addSublayer:",t)
+ pin(l,c"sorry",t)
+}
+// The page has to be drawn again, because something on it changed.
+priv fn page_changed(p:u64) needs { Mac } {
+ pin(p,c"rev",number(count_of(pinned(p,c"rev"))+1))
+ pin(p,c"changes",changes_on(p))
+ paint_pages()
+}
+// Words. The engine sends every letter with its place, and the marks and links that lie on the page. A sign is
+// seven words: from and to in the text, its line, and its box.
+priv const SIGN:u64 = 28
+priv fn letters_put(p:u64,b:[u8]) needs { Mac } {
+ pin(p,c"asked",number(1))
+ if word_of(b,0)!=0 || b.len()<12 { pin(p,c"units",data_of([])); pin(p,c"signs",data_of([])); return }
+ let n = word_of(b,4)
+ let at = 8+(n+1)/2*4
+ let m = word_of(b,at)
+ let signs = at+4
+ pin(p,c"units",data_of(b[8..8+n*2]))
+ pin(p,c"signs",data_of(b[signs..signs+m*SIGN]))
+ let list = many()
+ let links = many()
+ at=signs+m*SIGN
+ let left = word_of(b,at)
+ at+=4
+ while left>0 && at+44<=b.len() {
+  left-=1
+  let a = fresh(c"NSObject")
+  let kind = word_of(b,at+4)
+  pin(a,c"spot",number(word_of(b,at)))
+  pin(a,c"kind",number(kind))
+  pin(a,c"rgb",number(word_of(b,at+8)))
+  let hidden = word_of(b,at+12)&2!=0
+  pin(a,c"aim",number(word_of(b,at+16)))
+  pin(a,c"aimY",scalar(real_of(b,at+20)))
+  pin(a,c"box",rect_value(box_of(b,at+24)))
+  let quads = many()
+  let k = word_of(b,at+40)
+  at+=44
+  for _ in 0..k { set(quads,c"addObject:",rect_value(box_of(b,at))); at+=16 }
+  pin(a,c"quads",quads)
+  let said = word_of(b,at)
+  if said>0 { pin(a,c"words",text_from(b[at+4..at+4+said])); pin(a,c"was",pinned(a,c"words")) }
+  at+=4+(said+3)/4*4
+  let way = word_of(b,at)
+  if way>0 { pin(a,c"way",text_from(b[at+4..at+4+way])) }
+  at+=4+(way+3)/4*4
+  if !hidden { set(if kind==5 { links } else { list },c"addObject:",a) }
+ }
+ pin(p,c"links",links)
+ if pinned(p,c"marks")==0 { pin(p,c"born",list); pin(p,c"marks",msg(list,c"mutableCopy")); let _ = auto(pinned(p,c"marks")) }
+}
+priv fn read_request(p:u64) -> Vec<u8> needs { Mac } { let b:Vec<u8> = []; put_word(mut b,READ.to_u64()); put_word(mut b,source_of(p)); b }
+// Background thread.
+priv fn read_letters(me:u64,job:u64) needs { Mac } {
+ let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
+ let h = item(job,0)
+ if hold_wire(h) {
+  let r = talk(h,read_request(item(job,1)))
+  free_wire(h)
+  set(job,c"addObject:",data_of(r))
+  set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",if r.is_empty() { Mac.sel(c"broke:") } else { Mac.sel(c"lettered:") },job,0)
+ }
+ set(pool,c"drain")
+}
+priv fn lettered(job:u64) needs { Mac } { let p = item(job,1); if item(job,0)==engine() && pinned(p,c"signs")==0 { letters_put(p,bytes_of(item(job,2))); speak_pages() } }
+// The letters of a page, now. They are usually there already; if not, asking takes less than a millisecond.
+priv fn letters_now(p:u64) -> bool needs { Mac } {
+ if p==0 { return false }
+ if pinned(p,c"signs")!=0 { return true }
+ let h = engine()
+ if !hold_wire(h,1.0) { return false }
+ let r = talk(h,read_request(p))
+ free_wire(h)
+ if r.is_empty() { let job = many(); set(job,c"addObject:",h); set(job,c"addObject:",p); after(0.0,c"broke:",job); return false }
+ letters_put(p,r)
+ true
+}
+priv fn signs_of(p:u64) -> Vec<u8> needs { Mac } { if letters_now(p) { bytes_of(pinned(p,c"signs")) } else { [] } }
+priv fn units_of(p:u64) -> Vec<u16> needs { Mac } {
+ if !letters_now(p) { return [] }
+ let b = bytes_of(pinned(p,c"units"))
+ let v:Vec<u16> = Vec.with_capacity(b.len()/2)
+ for i in 0..b.len()/2 { v.push(b[i*2].to_u16()|b[i*2+1].to_u16()<<8) }
+ v
+}
+priv fn text_in(p:u64,at:u64,n:u64) -> u64 needs { Mac } {
+ let v = units_of(p)
+ let a = std.num.min(at,v.len())
+ let z = std.num.min(at+n,v.len())
+ Mac.from_units(Mac.cls(c"NSString"),Mac.sel(c"stringWithCharacters:length:"),v.view_of()[a..z])
+}
+priv fn page_text(p:u64) -> u64 needs { Mac } { text_in(p,0,NOWHERE/2) }
+priv fn sign_box(b:[u8],i:u64) -> Box { box_of(b,i*SIGN+12) }
+// The places between letters are numbered from 0 to as many as there are. This is the one nearest to a point: first
+// the line it is on, then the place on that line. Pages may be set sideways, and Arabic runs to the left.
+priv fn caret(b:[u8],q:Point) -> u64 {
+ let n = b.len()/SIGN
+ if n==0 { return 0 }
+ let along:f64 = 0.0
+ let across:f64 = 0.0
+ for i in 1..n { if word_of(b,i*SIGN+8)==word_of(b,i*SIGN-SIGN+8) { let r = sign_box(b,i); let s = sign_box(b,i-1); along+=(r.x+r.w/2.0-s.x-s.w/2.0).abs(); across+=(r.y+r.h/2.0-s.y-s.h/2.0).abs() } }
+ let upright = along>=across
+ // Lines set close reach into each other, so of those a point lies on the one whose middle is nearest counts. Of
+ // columns side by side it is the nearer one.
+ let best:u64 = 0
+ let far:f64 = 1.0e300
+ let mid:f64 = 1.0e300
+ let side:f64 = 1.0e300
+ for i in 0..n { far=low(far,off_line(sign_box(b,i),q,upright).0) }
+ for i in 0..n { let (a,m,_) = off_line(sign_box(b,i),q,upright); if a<=far+0.5 { mid=low(mid,m) } }
+ for i in 0..n {
+  let r = sign_box(b,i)
+  let (a,m,c) = off_line(r,q,upright)
+  if a<=far+0.5 && m<=mid+0.25*(if upright { r.h } else { r.w }) && c<side { side=c; best=i }
+ }
+ let r = sign_box(b,best)
+ let line = word_of(b,best*SIGN+8)
+ let (dx,dy) = if best+1<n && word_of(b,best*SIGN+SIGN+8)==line { let s = sign_box(b,best+1); (s.x+s.w/2.0-r.x-r.w/2.0,s.y+s.h/2.0-r.y-r.h/2.0) }
+  else if best>0 && word_of(b,best*SIGN-SIGN+8)==line { let s = sign_box(b,best-1); (r.x+r.w/2.0-s.x-s.w/2.0,r.y+r.h/2.0-s.y-s.h/2.0) }
+  else { (1.0f64,0.0f64) }
+ if (q.x-r.x-r.w/2.0)*dx+(q.y-r.y-r.h/2.0)*dy>0.0 { best+1 } else { best }
+}
+// How far a point is from a letter: outside its line, from the middle of its line, and along the line.
+priv fn off_line(r:Box,q:Point,upright:bool) -> (f64,f64,f64) {
+ let dx = high(high(r.x-q.x,q.x-r.x-r.w),0.0)
+ let dy = high(high(r.y-q.y,q.y-r.y-r.h),0.0)
+ if upright { (dy,(r.y+r.h/2.0-q.y).abs(),dx) } else { (dx,(r.x+r.w/2.0-q.x).abs(),dy) }
+}
+// The letter right under a point, or as many as there are when there is none.
+priv fn letter_at(b:[u8],q:Point) -> u64 {
+ let best = b.len()/SIGN
+ let near_by:f64 = 1.0e300
+ for i in 0..b.len()/SIGN { let r = sign_box(b,i); let m = (r.y+r.h/2.0-q.y).abs(); if inside(r,q) && m<near_by { near_by=m; best=i } }
+ best
+}
+// One box for every line a stretch of text covers.
+priv fn lines_in(b:[u8],from:u64,to:u64) -> Vec<Box> {
+ let out:Vec<Box> = []
+ let line = NOWHERE
+ for i in 0..b.len()/SIGN {
+  if word_of(b,i*SIGN+4)<=from || word_of(b,i*SIGN)>=to { continue }
+  let r = sign_box(b,i)
+  if word_of(b,i*SIGN+8)!=line { line=word_of(b,i*SIGN+8); out.push(r); continue }
+  let k = out.len()-1
+  out[k]=hull([out[k],r])
+ }
+ out
+}
+priv fn wordy(c:u16) -> bool { (c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==39 || c==95 || c==0x2019 || c==0xad || (c>=0xc0 && !blank(c) && !(c>=0x2000 && c<=0x206f) && !(c>=0x3000 && c<=0x303f)) }
+priv fn word_around(v:[u16],at:u64) -> Span {
+ if at>=v.len() { return Span{at:at,len:0} }
+ if !wordy(v[at]) { return Span{at:at,len:1} }
+ let a = at
+ let z = at+1
+ while a>0 && wordy(v[a-1]) { a-=1 }
+ while z<v.len() && wordy(v[z]) { z+=1 }
+ Span{at:a,len:z-a}
+}
+// Chosen words: a list of pieces, one for every page they run over. A piece is a page and a stretch of its text.
+priv fn piece(p:u64,at:u64,n:u64) -> u64 needs { Mac } { let l = many(); for o in [p,number(at),number(n)] { set(l,c"addObject:",o) }; l }
+priv fn chosen() -> u64 needs { Mac } { get(c"chosen") }
+priv fn has_words() -> bool needs { Mac } { doc()!=0 && count(chosen())>0 }
+priv fn choose_words(list:u64) needs { Mac } { if count(list)==0 && count(chosen())==0 { return }; keep(c"chosen",list); wash_all() }
+priv fn chosen_drop() needs { Mac } { choose_words(0); keep(c"anchor",0) }
+priv fn chosen_text() -> u64 needs { Mac } {
+ let out = many()
+ for i in 0..count(chosen()) { let k = item(chosen(),i); set(out,c"addObject:",text_in(item(k,0),count_of(item(k,1)),count_of(item(k,2)))) }
+ msg(out,c"componentsJoinedByString:",ns(c"\n"))
+}
+priv fn piece_lines(k:u64) -> Vec<Box> needs { Mac } { let at = count_of(item(k,1)); lines_in(signs_of(item(k,0)),at,at+count_of(item(k,2))) }
+// A place in the text of the whole document: how many pages in, and between which letters.
+@derive(Copy)
+priv struct Perch { page:u64, at:u64 }
+priv fn perch(q:Point) -> Perch needs { Mac } {
+ let i = page_near(q)
+ let p = page_at(i)
+ Perch{page:i,at:caret(signs_of(p),off_sheet(q,crop_of(p),turn_of(p),seat_on(i)))}
+}
+priv fn choose_between(a:Perch,b:Perch) needs { Mac } {
+ let (first,last) = if a.page<b.page || (a.page==b.page && a.at<=b.at) { (a,b) } else { (b,a) }
+ let list = many()
+ for i in first.page..last.page+1 {
+  let p = page_at(i)
+  let s = signs_of(p)
+  let n = s.len()/SIGN
+  let lo = if i==first.page { first.at } else { 0 }
+  let hi = std.num.min(if i==last.page { last.at } else { n },n)
+  if hi<=lo { continue }
+  let at = word_of(s,lo*SIGN)
+  set(list,c"addObject:",piece(p,at,word_of(s,(hi-1)*SIGN+4)-at))
+ }
+ choose_words(list)
+}
+// Every page on screen shows what is chosen and what was found on it. Ink is laid over the words so thinly that they
+// stay as black as they were.
+priv fn wash(l:u64,k:std.ffi.CStr,rects:[Box],crop:Box,turn:u64,share:f64) needs { Mac } {
+ let old = pinned(l,k)
+ if rects.is_empty() { if old!=0 { set(old,c"removeFromSuperlayer"); pin(l,k,0) }; return }
+ let s = if old!=0 { old } else { msg(Mac.cls(c"CAShapeLayer"),c"layer") }
+ let r = Mac.rect(l,Mac.sel(c"bounds"),0)
+ let path = Mac.path_new()
+ for q in rects { let b = onto_sheet(q,crop,turn,r); Mac.path_rect(path,0,box(b.x-0.5,b.y-0.5,b.w+1.0,b.h+1.0)) }
+ set(s,c"setPath:",path)
+ Mac.path_free(path)
+ set(s,c"setFillColor:",cg(color(COAL,share)))
+ if old==0 { set(l,c"addSublayer:",s); pin(l,k,s) }
+}
+priv fn washes(p:u64) needs { Mac } {
+ let l = pinned(p,c"leaf")
+ if l==0 { return }
+ let rects:Vec<Box> = []
+ for i in 0..count(chosen()) { let k = item(chosen(),i); if item(k,0)==p { for r in piece_lines(k) { rects.push(r) } } }
+ let crop = crop_of(p)
+ let turn = turn_of(p)
+ wash(l,c"washChosen",rects,crop,turn,CHOSEN)
+ let found:Vec<Box> = []
+ let now:Vec<Box> = []
+ if finding() && hits_count()>0 {
+  let i = index_of(p)
+  let n = hits_count()
+  let k = Mac.seek(msg(get(c"hits"),c"bytes"),n*3,i)
+  let current = if get(c"hit")==0 { n } else { count_of(get(c"hit")) }
+  let budget:u64 = 400
+  let s = if k<n && peek_hit(k,0)==i { signs_of(p) } else { [] }
+  while k<n && budget>0 && peek_hit(k,0)==i {
+   let at = peek_hit(k,1)
+   for r in lines_in(s,at,at+peek_hit(k,2)) { if k==current { now.push(r) } else { found.push(r) } }
+   k+=1
+   budget-=1
+  }
+ }
+ wash(l,c"washFound",found,crop,turn,FOUND)
+ wash(l,c"washNow",now,crop,turn,CURRENT)
+}
+priv fn wash_all() needs { Mac } { let live = get(c"live"); still(); for i in 0..count(live) { washes(item(live,i)) }; settle() }
+// For whoever listens instead of looking: the pages on screen, each with its words.
+priv fn speak_pages() needs { Mac } {
+ let desk = sheets()
+ let b = bounds_of(clip())
+ let near = pages_seen(b.y,b.y+b.h)
+ let list = many()
+ for i in near.at..near.at+near.len {
+  let p = page_at(i)
+  if pinned(p,c"signs")==0 { continue }
+  let r = Mac.turn_rect(win(),Mac.sel(c"convertRectToScreen:"),Mac.turn_rect(desk,Mac.sel(c"convertRect:toView:"),seat_on(i),0),0)
+  let e = Mac.spoken(Mac.cls(c"NSAccessibilityElement"),Mac.sel(c"accessibilityElementWithRole:frame:label:parent:"),ns(c"AXStaticText"),r,join(ns(c"Page "),decimal(i+1)),desk)
+  set(e,c"setAccessibilityValue:",page_text(p))
+  set(list,c"addObject:",e)
+ }
+ set(desk,c"setAccessibilityChildren:",list)
+}
+test "a page can be turned and every point finds its way back" {
+ let crop = box(10.0,20.0,600.0,800.0)
+ for turn in [0u64,90,180,270] {
+  let f = if turn%180==0 { box(100.0,50.0,300.0,400.0) } else { box(100.0,50.0,400.0,300.0) }
+  let r = onto_sheet(box(40.0,700.0,60.0,20.0),crop,turn,f)
+  let a = off_sheet(Point{x:r.x,y:r.y},crop,turn,f)
+  let b = off_sheet(Point{x:r.x+r.w,y:r.y+r.h},crop,turn,f)
+  assert (low(a.x,b.x)-40.0).abs()<0.001 && (high(a.x,b.x)-100.0).abs()<0.001
+  assert (low(a.y,b.y)-700.0).abs()<0.001 && (high(a.y,b.y)-720.0).abs()<0.001
+ }
+ // What stood at the top left stands at the top right after a quarter turn to the right.
+ let corner = onto_sheet(box(10.0,810.0,10.0,10.0),crop,90,box(0.0,0.0,400.0,300.0))
+ assert (corner.x+corner.w-400.0).abs()<0.001 && corner.y.abs()<0.001
+}
+test "sheets follow each other, stand alone or lie in pairs" {
+ let sizes:Vec<f64> = [600.0,800.0, 800.0,600.0, 600.0,800.0]
+ let out = Vec.filled<f64>(16,0.0)
+ lay(sizes,0,0.5,2.0,12.0,0,mut out)
+ assert out[2]==424.0 && out[3]==400.0+12.0+300.0+12.0+400.0
+ let b = seat_in(out,1)
+ assert b.x==AIR && b.y==412.0 && b.w==400.0 && b.h==300.0 && seat_in(out,0).x==AIR+50.0
+ assert seen_in(out,0.0,400.0).len==1 && seen_in(out,405.0,415.0).at==1 && seen_in(out,300.0,2000.0).len==3
+ assert closest_in(out,200.0,403.0)==0 && closest_in(out,200.0,411.0)==1 && closest_in(out,0.0,90000.0)==2
+ lay(sizes,1,1.0,2.0,12.0,1,mut out)
+ assert out[2]==824.0 && out[3]==600.0 && seat_in(out,1).y==0.0
+ lay(sizes,2,1.0,2.0,12.0,0,mut out)
+ assert out[2]==1636.0 && seat_in(out,0).x==AIR+200.0 && seat_in(out,1).x==AIR+812.0 && seat_in(out,1).y==100.0
+ assert seat_in(out,2).y==812.0 && out[3]==1612.0
+}
+priv fn sign_line(words:str,x:f64,y:f64,line:u64,from:u64,mut b:Vec<u8>) {
+ for i in 0..words.len() { put_word(mut b,from+i); put_word(mut b,from+i+1); put_word(mut b,line); let a = x+i.to_f64()*10.0; for v in [a,y,a+10.0,y+12.0] { put_real(mut b,v) } }
+}
+test "the pointer finds the place between two letters" {
+ let b:Vec<u8> = []
+ sign_line("hello",100.0,700.0,0,0,mut b)
+ sign_line("world",100.0,680.0,1,6,mut b)
+ assert caret(b,Point{x:104.0,y:705.0})==0 && caret(b,Point{x:106.0,y:705.0})==1
+ // Far to the right of a line is the end of that line, not the nearest letter of another one.
+ assert caret(b,Point{x:900.0,y:705.0})==5 && caret(b,Point{x:900.0,y:684.0})==10
+ assert caret(b,Point{x:20.0,y:20.0})==5 && letter_at(b,Point{x:125.0,y:683.0})==7 && letter_at(b,Point{x:300.0,y:683.0})==10
+ let r = lines_in(b,3,8)
+ assert r.len()==2 && r[0].x==130.0 && r[0].w==20.0 && r[1].x==100.0 && r[1].w==20.0
+}
+test "where lines reach into each other the nearer one counts" {
+ let b:Vec<u8> = []
+ sign_line("short",100.0,700.0,0,0,mut b)
+ sign_line("and a longer one",100.0,692.0,1,6,mut b)
+ assert caret(b,Point{x:146.0,y:706.0})==5 && caret(b,Point{x:240.0,y:706.0})==5 && caret(b,Point{x:126.0,y:697.0})==8
+ assert letter_at(b,Point{x:115.0,y:703.0})==1 && letter_at(b,Point{x:115.0,y:699.0})==6
+}
+test "a double click takes the word" {
+ let v = units("It's a café, 1912.")
+ let w = word_around(v,2)
+ assert w.at==0 && w.len==4
+ let c = word_around(v,9)
+ assert c.at==7 && c.len==4 && word_around(v,11).len==1 && word_around(v,14).len==4
+}

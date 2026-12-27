@@ -1,0 +1,246 @@
+namespace engine
+// How streams are packed. A broken stream gives what could be read of it, never nothing and never a trap.
+const HUGE:u64 = 1_073_741_824
+fn unpack_flate(d:[u8]) -> Vec<u8> {
+ let out:Vec<u8> = []
+ let opt = std.compress.deflate.Options{max_out:HUGE,max_blocks:std.u64.MAX,size_hint:d.len()*4+64}
+ let fine = try { std.compress.deflate.inflate_zlib_consumed_into(d,opt,mut out)?; true } catch { std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => false }
+ if fine { return out }
+ out.clear()
+ // A stream may have no header, a wrong check sum, or end in the middle.
+ let h = at(d,0).to_u64()<<8|at(d,1).to_u64()
+ let from:u64 = if at(d,0)&15==8 && h%31==0 { 2 } else if at(d,0)&15==8 && at(d,0)>>4<=7 { 2 } else { 0 }
+ patient(cut(d,from,d.len()),mut out)
+ if out.is_empty() && from==2 { patient(d,mut out) }
+ out
+}
+struct Bits { at:u64, hold:u64, n:u64 }
+@inline fn need(d:[u8],mut b:Bits,n:u64) -> bool {
+ while b.n<n { if b.at>=d.len() { return false }; b.hold|=d[b.at].to_u64()<<b.n; b.at+=1; b.n+=8 }
+ true
+}
+fn take(d:[u8],mut b:Bits,n:u64) -> u64 { if n==0 || !need(d,mut b,n) { return 0 }; let v = b.hold&((1u64<<n)-1); b.hold>>=n; b.n-=n; v }
+struct Codes { count:[u16;16], symbol:Vec<u16> }
+fn codes_of(lens:[u8]) -> Codes {
+ let count:[u16;16] = [0;16]
+ for l in lens { count[(l&15).to_u64()]+=1 }
+ count[0]=0
+ let off:[u64;16] = [0;16]
+ for i in 1u64..15 { off[i+1]=off[i]+count[i].to_u64() }
+ let symbol = Vec.filled<u16>(lens.len()+1,0)
+ for i in 0..lens.len() { let l = (lens[i]&15).to_u64(); if l>0 { symbol[off[l]]=i.to_u16(); off[l]+=1 } }
+ Codes{count:count,symbol:move symbol}
+}
+fn next_code(d:[u8],mut b:Bits,c:Codes) -> u64 {
+ let code:i64 = 0
+ let first:i64 = 0
+ let index:i64 = 0
+ for l in 1u64..16 {
+  if !need(d,mut b,1) { return 999 }
+  code|=(b.hold&1).to_i64()
+  b.hold>>=1
+  b.n-=1
+  let n = c.count[l].to_i64()
+  if code-n<first { let k = (index+code-first).to_u64(); return if k<c.symbol.len() { c.symbol[k].to_u64() } else { 999 } }
+  index+=n
+  first=(first+n)<<1
+  code<<=1
+ }
+ 999
+}
+const LEN_BASE:[u16;29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
+const LEN_MORE:[u8;29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
+const FAR_BASE:[u16;30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
+const FAR_MORE:[u8;30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
+const ORDER:[u8;19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+fn patient(d:[u8],mut out:Vec<u8>) {
+ let b = Bits{at:0,hold:0,n:0}
+ while true {
+  if !need(d,mut b,3) { return }
+  let last = take(d,mut b,1)==1
+  let kind = take(d,mut b,2)
+  if kind==0 {
+   b.hold=0
+   b.n=0
+   let n = at(d,b.at).to_u64()|at(d,b.at+1).to_u64()<<8
+   b.at+=4
+   if b.at>=d.len() { return }
+   out.push_bytes(cut(d,b.at,n))
+   b.at+=n
+  } else if kind==3 { return } else {
+   let lens:Vec<u8> = []
+   let nl:u64 = 288
+   if kind==1 { for i in 0u64..288 { lens.push(if i<144 { 8 } else if i<256 { 9 } else if i<280 { 7 } else { 8 }) }; for _ in 0u64..30 { lens.push(5) } }
+   else {
+    nl=take(d,mut b,5)+257
+    let nd = take(d,mut b,5)+1
+    let nc = take(d,mut b,4)+4
+    let cl = Vec.filled<u8>(19,0)
+    for i in 0..nc { cl[ORDER[i].to_u64()]=take(d,mut b,3).to_u8() }
+    let cc = codes_of(cl)
+    while lens.len()<nl+nd {
+     let s = next_code(d,mut b,cc)
+     if s<16 { lens.push(s.to_u8()); continue }
+     if s>18 { return }
+     let (v,n) = if s==16 { (if lens.is_empty() { 0u8 } else { lens[lens.len()-1] },3+take(d,mut b,2)) } else if s==17 { (0u8,3+take(d,mut b,3)) } else { (0u8,11+take(d,mut b,7)) }
+     for _ in 0..n { lens.push(v) }
+    }
+   }
+   let all = lens.view_of()
+   let lc = codes_of(all[0..nl])
+   let dc = codes_of(all[nl..all.len()])
+   while true {
+    let s = next_code(d,mut b,lc)
+    if s<256 { out.push(s.to_u8()); continue }
+    if s==256 { break }
+    if s>285 { return }
+    let n = LEN_BASE[s-257].to_u64()+take(d,mut b,LEN_MORE[s-257].to_u64())
+    let f = next_code(d,mut b,dc)
+    if f>29 { return }
+    let back = FAR_BASE[f].to_u64()+take(d,mut b,FAR_MORE[f].to_u64())
+    if back>out.len() || out.len()>HUGE { return }
+    for _ in 0..n { let c = out[out.len()-back]; out.push(c) }
+   }
+  }
+  if last { return }
+ }
+}
+fn unpack_lzw(d:[u8],early:bool) -> Vec<u8> {
+ let out:Vec<u8> = []
+ // For every code: where its bytes last stood in what came out, and how many there are.
+ let from = Vec.filled<u64>(4097,0)
+ let many = Vec.filled<u64>(4097,0)
+ let next:u64 = 258
+ let wide:u64 = 9
+ let hold:u64 = 0
+ let n:u64 = 0
+ let i:u64 = 0
+ let prev:u64 = 9999
+ let lag:u64 = if early { 1 } else { 0 }
+ while true {
+  while n<wide { if i>=d.len() { return out }; hold=(hold<<8|d[i].to_u64())&0xffffffff; i+=1; n+=8 }
+  let c = hold>>(n-wide)&((1u64<<wide)-1)
+  n-=wide
+  if c==256 { next=258; wide=9; prev=9999; continue }
+  if c==257 || out.len()>HUGE { return out }
+  let start = out.len()
+  if c<256 { out.push(c.to_u8()) }
+  else if c<next && c>257 { for k in 0..many[c] { let b = out[from[c]+k]; out.push(b) } }
+  else if prev!=9999 { let l = if prev<256 { 1 } else { many[prev] }; let s = start-l; for k in 0..l { let b = out[s+k]; out.push(b) }; let b = out[s]; out.push(b) }
+  else { return out }
+  if prev!=9999 && next<4096 {
+   let l = if prev<256 { 1 } else { many[prev] }
+   from[next]=start-l
+   many[next]=l+1
+   next+=1
+  }
+  prev=c
+  wide=if next+lag>=2048 { 12 } else if next+lag>=1024 { 11 } else if next+lag>=512 { 10 } else { 9 }
+ }
+ out
+}
+fn unpack_85(d:[u8]) -> Vec<u8> {
+ let out:Vec<u8> = []
+ let v:u64 = 0
+ let n:u64 = 0
+ for i in 0..d.len() {
+  let c = d[i]
+  if is_space(c) { continue }
+  if c=='~' { break }
+  if c=='z' && n==0 { for _ in 0u64..4 { out.push(0) }; continue }
+  if c<33 || c>117 { if c=='<' { continue }; break }
+  v=v*85+(c-33).to_u64()
+  n+=1
+  if n==5 { for s in [24u64,16,8,0] { out.push((v>>s&255).to_u8()) }; v=0; n=0 }
+ }
+ if n>1 { for _ in n..5 { v=v*85+84 }; for k in 0..n-1 { out.push((v>>(24-k*8)&255).to_u8()) } }
+ out
+}
+fn unpack_run(d:[u8]) -> Vec<u8> {
+ let out:Vec<u8> = []
+ let i:u64 = 0
+ while i<d.len() {
+  let c = d[i].to_u64()
+  i+=1
+  if c==128 { break }
+  if c<128 { out.push_bytes(cut(d,i,c+1)); i+=c+1 } else { let b = at(d,i); i+=1; if out.len()<HUGE { for _ in 0..257-c { out.push(b) } } }
+ }
+ out
+}
+fn unpredict(move d:Vec<u8>,kind:u64,colors:u64,bits:u64,columns:u64) -> Vec<u8> {
+ if kind<2 || colors==0 || colors>64 || bits==0 || bits>32 || columns==0 || columns>16_000_000 { return d }
+ let unit = std.num.max((colors*bits+7)/8,1)
+ let row = (columns*colors*bits+7)/8
+ if kind==2 {
+  let rows = d.len()/row
+  if bits==8 { for y in 0..rows { let o = y*row; for x in unit..row { d[o+x]=std.u8.wrapping_add(d[o+x],d[o+x-unit]) } } }
+  else if bits==16 { for y in 0..rows { let o = y*row; let x = unit; while x+1<row { let s = be16(d,o+x)+be16(d,o+x-unit); d[o+x]=(s>>8&255).to_u8(); d[o+x+1]=(s&255).to_u8(); x+=2 } } }
+  else {
+   let mask = (1u64<<bits)-1
+   for y in 0..rows {
+    let old = Vec.filled<u64>(colors,0)
+    for x in 0..columns { for c in 0..colors {
+     let p = (x*colors+c)*bits
+     let sh = 8-bits-p%8
+     let k = y*row+p/8
+     let v = (d[k].to_u64()>>sh)+old[c]&mask
+     old[c]=v
+     d[k]=(d[k].to_u64()&(255^mask<<sh)|v<<sh).to_u8()
+    } }
+   }
+  }
+  return d
+ }
+ let rows = (d.len()+row)/(row+1)
+ let out = Vec.with_capacity_u8(rows*row+16)
+ let blank = Vec.filled<u8>(row,0)
+ for y in 0..rows {
+  let s = y*(row+1)
+  let tag = d[s]
+  let line = cut(d,s+1,row)
+  let o = out.len()
+  out.push_bytes(line)
+  if line.len()<row { out.push_bytes(blank.view_of()[0..row-line.len()]) }
+  let u = if y>0 { o-row } else { 0 }
+  if tag==1 { for x in unit..row { out[o+x]=std.u8.wrapping_add(out[o+x],out[o+x-unit]) } }
+  else if tag==2 { if y>0 { for x in 0..row { out[o+x]=std.u8.wrapping_add(out[o+x],out[u+x]) } } }
+  else if tag==3 { for x in 0..row { let a = if x>=unit { out[o+x-unit].to_u64() } else { 0 }; let b = if y>0 { out[u+x].to_u64() } else { 0 }; out[o+x]=std.u8.wrapping_add(out[o+x],((a+b)/2).to_u8()) } }
+  else if tag==4 {
+   for x in 0..row {
+    let a = if x>=unit { out[o+x-unit].to_i64() } else { 0 }
+    let b = if y>0 { out[u+x].to_i64() } else { 0 }
+    let c = if y>0 && x>=unit { out[u+x-unit].to_i64() } else { 0 }
+    let p = a+b-c
+    let pa = (p-a).abs()
+    let pb = (p-b).abs()
+    let pc = (p-c).abs()
+    out[o+x]=std.u8.wrapping_add(out[o+x],(if pa<=pb && pa<=pc { a } else if pb<=pc { b } else { c }).to_u8())
+   }
+  }
+ }
+ out
+}
+test "flate, whole and broken" {
+ let plain:Vec<u8> = []
+ for i in 0u64..5000 { plain.push((i*i/7&255).to_u8()) }
+ let z = std.compress.deflate.deflate_zlib(plain)
+ assert unpack_flate(z).eq(plain)
+ let half = unpack_flate(cut(z,0,z.len()/2))
+ assert half.len()>100 && plain.view_of()[0..half.len()].eq(half)
+ z[z.len()-1]=std.u8.wrapping_add(z[z.len()-1],1)
+ assert unpack_flate(z).eq(plain)
+}
+test "the small filters" {
+ assert same(unpack_85("87cURD]i,\"Ebo80~>"),"Hello World!")
+ let run:Vec<u8> = [2,65,66,67,254,68,128]
+ assert same(unpack_run(run),"ABCDDD")
+ let lzw:Vec<u8> = [0x80,0x0b,0x60,0x50,0x22,0x0c,0x0c,0x85,0x01]
+ let want:Vec<u8> = [45,45,45,45,45,65,45,45,45,66]
+ assert unpack_lzw(lzw,true).eq(want)
+}
+test "every row filter of png" {
+ let rows:Vec<u8> = [0,1,2,3,4, 1,1,1,1,1, 2,1,1,1,1, 3,2,2,2,2, 4,1,1,1,1]
+ let out = unpredict(move rows,15,1,8,4)
+ let want:Vec<u8> = [1,2,3,4, 1,2,3,4, 2,3,4,5, 3,5,6,7, 4,6,7,8]
+ assert out.eq(want)
+}

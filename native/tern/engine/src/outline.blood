@@ -1,0 +1,653 @@
+namespace engine
+// Font programs: TrueType, CFF and Type 1. They give outlines, widths and names; what a PDF makes of them is in font.blood.
+// Outlines are kept in ems, the vertical axis pointing up.
+const MOVE:u8 = 0
+const LINE:u8 = 1
+const QUAD:u8 = 2
+const CURVE:u8 = 3
+const CLOSE:u8 = 4
+@derive(Copy)
+struct Form { v0:u32, v1:u32, p0:u32, box:Area }
+struct Pen { pts:Vec<f32>, verbs:Vec<u8>, x:f64, y:f64, sx:f64, sy:f64, open:bool, m:Mat }
+fn Pen.new() -> Pen { Pen{pts:[],verbs:[],x:0.0,y:0.0,sx:0.0,sy:0.0,open:false,m:SAME} }
+@inline fn Pen.put(mut p:Pen,x:f64,y:f64) { p.pts.push(px(p.m,x,y).to_f32()); p.pts.push(py(p.m,x,y).to_f32()) }
+fn Pen.shut(mut p:Pen) { if p.open { p.verbs.push(CLOSE); p.open=false; p.x=p.sx; p.y=p.sy } }
+fn Pen.move_to(mut p:Pen,x:f64,y:f64) { p.shut(); p.verbs.push(MOVE); p.put(x,y); p.x=x; p.y=y; p.sx=x; p.sy=y; p.open=true }
+fn Pen.go(mut p:Pen) { if !p.open { let x = p.x; let y = p.y; p.move_to(x,y) } }
+fn Pen.line_to(mut p:Pen,x:f64,y:f64) { p.go(); p.verbs.push(LINE); p.put(x,y); p.x=x; p.y=y }
+fn Pen.quad_to(mut p:Pen,a:f64,b:f64,x:f64,y:f64) { p.go(); p.verbs.push(QUAD); p.put(a,b); p.put(x,y); p.x=x; p.y=y }
+fn Pen.curve_to(mut p:Pen,a:f64,b:f64,c:f64,d:f64,x:f64,y:f64) { p.go(); p.verbs.push(CURVE); p.put(a,b); p.put(c,d); p.put(x,y); p.x=x; p.y=y }
+// By steps, the way charstrings speak.
+fn Pen.step(mut p:Pen,dx:f64,dy:f64) { let x = p.x+dx; let y = p.y+dy; p.move_to(x,y) }
+fn Pen.by(mut p:Pen,dx:f64,dy:f64) { let x = p.x+dx; let y = p.y+dy; p.line_to(x,y) }
+fn Pen.bend(mut p:Pen,a:f64,b:f64,c:f64,d:f64,e:f64,f:f64) {
+ let x1 = p.x+a
+ let y1 = p.y+b
+ let x2 = x1+c
+ let y2 = y1+d
+ p.curve_to(x1,y1,x2,y2,x2+e,y2+f)
+}
+fn bounds(pts:[f32],from:u64) -> Area {
+ let r = NOWHERE
+ let i = from
+ while i+1<pts.len() { let x = pts[i]; let y = pts[i+1]; r=Area{x0:std.f32.min(r.x0,x),y0:std.f32.min(r.y0,y),x1:std.f32.max(r.x1,x),y1:std.f32.max(r.y1,y)}; i+=2 }
+ r
+}
+@derive(Copy)
+struct Cut { a:u64, n:u64 }
+@derive(Copy)
+struct Sub { plat:u64, enc:u64, at:u64, form:u64 }
+struct Prog {
+ kind:u8, d:Vec<u8>, count:u64, unit:f64,
+ // sfnt
+ glyf:Cut, loca:Cut, hmtx:Cut, post:Cut, long:bool, metrics:u64, subs:Vec<Sub>, maps:Cut,
+ // CFF
+ chars:Vec<Cut>, common:Vec<Cut>, own:Vec<Vec<Cut>>, pick:Vec<u8>, set:Vec<u16>, cid:bool, order:str, texts:Vec<Cut>, mats:Vec<Mat>, code:Vec<u32>,
+ // Type 1
+ names:Vec<str>, codes:Vec<str>, len_iv:u64, m:Mat,
+}
+fn no_prog() -> Prog { Prog{kind:0,d:[],count:0,unit:1000.0,glyf:Cut{a:0,n:0},loca:Cut{a:0,n:0},hmtx:Cut{a:0,n:0},post:Cut{a:0,n:0},long:false,metrics:0,subs:[],maps:Cut{a:0,n:0},chars:[],common:[],own:[],pick:[],set:[],cid:false,order:"",texts:[],mats:[],code:[],names:[],codes:[],len_iv:4,m:mat(0.001,0.0,0.0,0.001,0.0,0.0)} }
+// Whatever the dictionary called it: look at the bytes.
+fn read_prog(move d:Vec<u8>,face:u64) -> Prog {
+ let h = be32(d,0)
+ if h==0x00010000 || h==0x74727565 || h==0x4f54544f || h==0x74746366 { return read_sfnt(move d,face) }
+ if at(d,0)==0x80 || has(d,0,"%!") { return read_type1(move d) }
+ if at(d,0)==1 && at(d,1)<16 && at(d,2)>=4 { let p = no_prog(); let n = d.len(); p.d=move d; read_cff(mut p,0,n); return p }
+ let k = find(d,0,std.num.min(d.len(),4096),"%!")
+ if k<d.len() { return read_type1(cut(d,k,d.len()).to_vec()) }
+ no_prog()
+}
+fn read_sfnt(move d:Vec<u8>,face:u64) -> Prog {
+ let p = no_prog()
+ let base = if be32(d,0)==0x74746366 { be32(d,12+std.num.min(face,std.num.max(be32(d,8),1)-1)*4) } else { 0 }
+ let n = be16(d,base+4)
+ let head = Cut{a:0,n:0}
+ let hhea = Cut{a:0,n:0}
+ let maxp = Cut{a:0,n:0}
+ let cff = Cut{a:0,n:0}
+ for i in 0..n {
+  let e = base+12+i*16
+  let t = be32(d,e)
+  let c = Cut{a:be32(d,e+8),n:be32(d,e+12)}
+  if c.a>=d.len() { continue }
+  if t==0x68656164 { head=c } else if t==0x68686561 { hhea=c } else if t==0x6d617870 { maxp=c } else if t==0x676c7966 { p.glyf=c } else if t==0x6c6f6361 { p.loca=c }
+  else if t==0x686d7478 { p.hmtx=c } else if t==0x706f7374 { p.post=c } else if t==0x636d6170 { p.maps=c } else if t==0x43464620 { cff=c }
+ }
+ if head.n>0 && be32(d,head.a+12)!=0x5f0f3cf5 { for by in [head.a-1,head.a+1] { if be32(d,by+12)==0x5f0f3cf5 { head.a=by; break } } }
+ p.unit=if head.n>0 { std.f64.max(be16(d,head.a+18).to_f64(),16.0) } else { 1000.0 }
+ p.long=be16(d,head.a+50)!=0
+ p.count=be16(d,maxp.a+4)
+ p.metrics=be16(d,hhea.a+34)
+ // A table that begins one byte early or late is seen in the wild; its first number is always zero, its second small.
+ if p.maps.n>0 {
+  for by in [p.maps.a,p.maps.a-1,p.maps.a+1] { let q = be16(d,by+2); if be16(d,by)==0 && q>0 && q<33 { p.maps.a=by; break } }
+  for i in 0..std.num.min(be16(d,p.maps.a+2),64) {
+   let e = p.maps.a+4+i*8
+   let o = p.maps.a+be32(d,e+4)
+   if o<d.len() { p.subs.push(Sub{plat:be16(d,e),enc:be16(d,e+2),at:o,form:be16(d,o)}) }
+  }
+ }
+ p.d=move d
+ if cff.n>0 { let g = p.count; read_cff(mut p,cff.a,cff.n); if p.kind==2 { p.count=std.num.max(g,p.chars.len()) } }
+ else if p.loca.n>0 { p.kind=1; let most = p.loca.n/(if p.long { 4 } else { 2 }); if p.count==0 || p.count+1>most { p.count=if most>0 { most-1 } else { 0 } } }
+ p
+}
+fn in_map(d:[u8],s:Sub,c:u32) -> u32 {
+ let o = s.at
+ let code = c.to_u64()
+ if s.form==0 { return if code<256 { at(d,o+6+code).to_u32() } else { 0 } }
+ if s.form==4 {
+  if code>0xffff { return 0 }
+  let n = be16(d,o+6)/2
+  let lo:u64 = 0
+  let hi = n
+  while lo<hi { let m = (lo+hi)/2; if be16(d,o+14+m*2)<code { lo=m+1 } else { hi=m } }
+  if lo>=n { return 0 }
+  let first = be16(d,o+16+n*2+lo*2)
+  if code<first { return 0 }
+  let delta = be16(d,o+16+n*4+lo*2)
+  let rp = o+16+n*6+lo*2
+  let r = be16(d,rp)
+  if r==0 || r==0xffff { return ((code+delta)&0xffff).to_u32() }
+  let g = be16(d,rp+r+(code-first)*2)
+  return if g==0 { 0 } else { ((g+delta)&0xffff).to_u32() }
+ }
+ if s.form==6 { let first = be16(d,o+6); let n = be16(d,o+8); return if code>=first && code-first<n { be16(d,o+10+(code-first)*2).to_u32() } else { 0 } }
+ if s.form==12 || s.form==13 {
+  let lo:u64 = 0
+  let hi = be32(d,o+12)
+  while lo<hi { let m = (lo+hi)/2; if be32(d,o+16+m*12+4)<code { lo=m+1 } else { hi=m } }
+  let e = o+16+lo*12
+  let first = be32(d,e)
+  if lo>=be32(d,o+12) || code<first { return 0 }
+  return ((be32(d,e+8)+(if s.form==12 { code-first } else { 0 }))&0xffffffff).to_u32()
+ }
+ if s.form==10 { let first = be32(d,o+12); let n = be32(d,o+16); return if code>=first && code-first<n { be16(d,o+20+(code-first)*2).to_u32() } else { 0 } }
+ if s.form==2 {
+  let hb = code>>8
+  let lb = code&255
+  let key = be16(d,o+6+hb*2)/8
+  if key==0 && hb>0 { return 0 }
+  let e = o+518+key*8
+  let first = be16(d,e)
+  let n = be16(d,e+2)
+  if lb<first || lb-first>=n { return 0 }
+  let g = be16(d,e+6+be16(d,e+6)+(lb-first)*2)
+  return if g==0 { 0 } else { ((g+be16(d,e+4))&0xffff).to_u32() }
+ }
+ 0
+}
+fn Prog.sub(p:Prog,plat:u64,enc:u64) -> Option<Sub> { for s in p.subs { if s.plat==plat && s.enc==enc { return .Some(s) } }; .None }
+// A character to a glyph, through whichever Unicode table the font has.
+fn Prog.glyph(p:Prog,c:u32) -> u32 {
+ for (a,b) in [(3u64,10u64),(0,4),(0,6),(3,1),(0,3),(0,2),(0,1),(0,0)] { if p.sub(a,b) is .Some(s) { let g = in_map(p.d,s,c); if g!=0 { return g } } }
+ 0
+}
+fn Prog.advance(p:Prog,g:u32) -> f64 {
+ if p.metrics==0 { return 0.0 }
+ let i = std.num.min(g.to_u64(),p.metrics-1)
+ be16(p.d,p.hmtx.a+i*4).to_f64()/p.unit
+}
+// The names in a `post` table, one per glyph.
+fn Prog.post_names(p:Prog) -> Vec<str> {
+ let out:Vec<str> = []
+ if p.post.n<34 { return out }
+ let mac = MAC_NAMES.split(" ")
+ let form = be32(p.d,p.post.a)
+ if form==0x00010000 { return mac }
+ if form!=0x00020000 { return out }
+ let n = be16(p.d,p.post.a+32)
+ let i = p.post.a+34+n*2
+ let own:Vec<str> = []
+ let end = std.num.min(p.post.a+p.post.n,p.d.len())
+ while i<end { let l = at(p.d,i).to_u64(); own.push(latin(cut(p.d,i+1,l))); i+=l+1 }
+ for g in 0..n { let k = be16(p.d,p.post.a+34+g*2); out.push(if k<258 { mac[k].clone() } else if k-258<own.len() { own[k-258].clone() } else { "" }) }
+ out
+}
+fn Prog.draw(p:Prog,g:u32,mut pen:Pen) {
+ if p.kind==1 { pen.m=mat(1.0/p.unit,0.0,0.0,1.0/p.unit,0.0,0.0); let left:u64 = 40_000; sketch(p,g,SAME,0,mut left,mut pen) }
+ else if p.kind==2 { let i = g.to_u64(); if i<p.chars.len() { let fd = if p.pick.len()>i { p.pick[i].to_u64() } else { 0 }; pen.m=if fd<p.mats.len() { p.mats[fd] } else { mat(0.001,0.0,0.0,0.001,0.0,0.0) }; let r = Run.new(); run2(p,p.chars[i],fd,mut r,mut pen,0); pen.shut() } }
+ else if p.kind==3 { let i = g.to_u64(); if i<p.chars.len() { pen.m=p.m; let r = Run.new(); run1(p,p.chars[i],mut r,mut pen,0); pen.shut() } }
+}
+@derive(Copy)
+struct Dot { x:f64, y:f64, on:bool }
+fn sketch(p:Prog,g:u32,m:Mat,deep:u64,mut left:u64,mut pen:Pen) {
+ let i = g.to_u64()
+ if i>=p.count || deep>8 { return }
+ let a = if p.long { be32(p.d,p.loca.a+i*4) } else { be16(p.d,p.loca.a+i*2)*2 }
+ let b = if p.long { be32(p.d,p.loca.a+i*4+4) } else { be16(p.d,p.loca.a+i*2+2)*2 }
+ if b<=a || a>=p.glyf.n { return }
+ let o = p.glyf.a+a
+ let n = sbe16(p.d,o)
+ let k = o+10
+ if n<0 {
+  while true {
+   let fl = be16(p.d,k)
+   let sub = be16(p.d,k+2).to_u32()
+   k+=4
+   let dx = 0.0
+   let dy = 0.0
+   if fl&1!=0 { if fl&2!=0 { dx=sbe16(p.d,k).to_f64(); dy=sbe16(p.d,k+2).to_f64() }; k+=4 }
+   else { if fl&2!=0 { dx=small_of(at(p.d,k)); dy=small_of(at(p.d,k+1)) }; k+=2 }
+   let q = mat(1.0,0.0,0.0,1.0,dx,dy)
+   if fl&8!=0 { let s = sbe16(p.d,k).to_f64()/16384.0; q.a=s; q.d=s; k+=2 }
+   else if fl&64!=0 { q.a=sbe16(p.d,k).to_f64()/16384.0; q.d=sbe16(p.d,k+2).to_f64()/16384.0; k+=4 }
+   else if fl&128!=0 { q.a=sbe16(p.d,k).to_f64()/16384.0; q.b=sbe16(p.d,k+2).to_f64()/16384.0; q.c=sbe16(p.d,k+4).to_f64()/16384.0; q.d=sbe16(p.d,k+6).to_f64()/16384.0; k+=8 }
+   sketch(p,sub,times(q,m),deep+1,mut left,mut pen)
+   if fl&32==0 || k>=p.d.len() || left==0 { return }
+  }
+ }
+ let rings = n.to_u64()
+ if rings==0 { return }
+ let ends:Vec<u64> = []
+ for r in 0..rings { ends.push(be16(p.d,k+r*2)) }
+ let total = ends[rings-1]+1
+ if total>left { left=0; return }
+ left-=total
+ k+=rings*2
+ k+=2+be16(p.d,k)
+ let flags:Vec<u8> = Vec.with_capacity_u8(total)
+ while flags.len()<total {
+  if k>=p.d.len() { return }
+  let f = p.d[k]
+  k+=1
+  flags.push(f)
+  if f&8!=0 { let r = at(p.d,k); k+=1; for _ in 0..r.to_u64() { if flags.len()<total { flags.push(f) } } }
+ }
+ let dots:Vec<Dot> = Vec.with_capacity(total)
+ let x:f64 = 0.0
+ for f in flags { if f&2!=0 { let v = at(p.d,k).to_f64(); k+=1; x+=if f&16!=0 { v } else { 0.0-v } } else if f&16==0 { x+=sbe16(p.d,k).to_f64(); k+=2 }; dots.push(Dot{x:x,y:0.0,on:f&1!=0}) }
+ let y:f64 = 0.0
+ for j in 0..total { let f = flags[j]; if f&4!=0 { let v = at(p.d,k).to_f64(); k+=1; y+=if f&32!=0 { v } else { 0.0-v } } else if f&32==0 { y+=sbe16(p.d,k).to_f64(); k+=2 }; let q = dots[j].x; dots[j]=Dot{x:px(m,q,y),y:py(m,q,y),on:dots[j].on} }
+ let first:u64 = 0
+ for e in ends {
+  if e<first || e>=total { return }
+  ring(dots.view_of()[first..e+1],mut pen)
+  first=e+1
+ }
+}
+fn small_of(b:u8) -> f64 { let v = b.to_f64(); if v>127.0 { v-256.0 } else { v } }
+fn ring(d:[Dot],mut pen:Pen) {
+ let n = d.len()
+ if n<2 { return }
+ // Begin on a point that lies on the line, or between two that do not.
+ let s:u64 = 0
+ while s<n && !d[s].on { s+=1 }
+ let start = if s<n { d[s] } else { s=0; Dot{x:(d[n-1].x+d[0].x)/2.0,y:(d[n-1].y+d[0].y)/2.0,on:false} }
+ pen.move_to(start.x,start.y)
+ let from = if start.on { s+1 } else { s }
+ let count = if start.on { n-1 } else { n }
+ let hold = Dot{x:0.0,y:0.0,on:true}
+ for i in 0..count {
+  let c = d[(from+i)%n]
+  if c.on { if hold.on { pen.line_to(c.x,c.y) } else { pen.quad_to(hold.x,hold.y,c.x,c.y) }; hold=Dot{x:0.0,y:0.0,on:true} }
+  else { if !hold.on { pen.quad_to(hold.x,hold.y,(hold.x+c.x)/2.0,(hold.y+c.y)/2.0) }; hold=Dot{x:c.x,y:c.y,on:false} }
+ }
+ if !hold.on { pen.quad_to(hold.x,hold.y,start.x,start.y) }
+ pen.shut()
+}
+// CFF
+fn index_at(d:[u8],mut i:u64,end:u64) -> Vec<Cut> {
+ let out:Vec<Cut> = []
+ let n = be16(d,i)
+ i+=2
+ if n==0 { return out }
+ let w = at(d,i).to_u64()
+ i+=1
+ if w==0 || w>4 || i+(n+1)*w>end { return out }
+ let base = i+(n+1)*w-1
+ let a = big(d,i,w)
+ for k in 1..=n { let b = big(d,i+k*w,w); if b<a || base+b>end { return out }; out.push(Cut{a:base+a,n:b-a}); a=b }
+ i=base+a
+ out
+}
+struct Entry { op:u64, v:Vec<f64> }
+fn dict_at(d:[u8],c:Cut) -> Vec<Entry> {
+ let out:Vec<Entry> = []
+ let v:Vec<f64> = []
+ let i = c.a
+ let end = c.a+c.n
+ while i<end {
+  let b = at(d,i).to_u64()
+  i+=1
+  if b<=21 { let op = if b==12 { i+=1; 1200+at(d,i-1).to_u64() } else { b }; out.push(Entry{op:op,v:move v}); v=[] }
+  else if b==28 { v.push(sbe16(d,i).to_f64()); i+=2 }
+  else if b==29 { let x = be32(d,i).to_f64(); v.push(if x>=2147483648.0 { x-4294967296.0 } else { x }); i+=4 }
+  else if b==30 {
+   let s:Vec<u8> = []
+   let more = true
+   while more && i<end { let c2 = at(d,i); i+=1; for h in [c2>>4,c2&15] { if h<10 { s.push(48+h) } else if h==10 { s.push('.') } else if h==11 { s.push('E') } else if h==12 { s.push('E'); s.push('-') } else if h==14 { s.push('-') } else if h==15 { more=false; break } } }
+   v.push(std.num.parse_f64(latin(s)) ?? 0.0)
+  } else if b>=32 && b<=246 { v.push(b.to_f64()-139.0) }
+  else if b>=247 && b<=250 { v.push((b.to_f64()-247.0)*256.0+at(d,i).to_f64()+108.0); i+=1 }
+  else if b>=251 && b<=254 { v.push(0.0-(b.to_f64()-251.0)*256.0-at(d,i).to_f64()-108.0); i+=1 }
+ }
+ out
+}
+fn entry(e:Vec<Entry>,op:u64,k:u64,or:f64) -> f64 { for x in e { if x.op==op { return if k<x.v.len() { x.v[k] } else { or } } }; or }
+fn has_entry(e:Vec<Entry>,op:u64) -> bool { for x in e { if x.op==op { return true } }; false }
+fn place(e:Vec<Entry>,op:u64,k:u64) -> u64 { let v = entry(e,op,k,0.0); if v>0.0 && v<4.0e9 { v.to_u64() } else { 0 } }
+fn entry_mat(e:Vec<Entry>) -> Option<Mat> { if has_entry(e,1207) { .Some(mat(entry(e,1207,0,0.001),entry(e,1207,1,0.0),entry(e,1207,2,0.0),entry(e,1207,3,0.001),entry(e,1207,4,0.0),entry(e,1207,5,0.0))) } else { .None } }
+fn read_cff(mut p:Prog,o:u64,n:u64) {
+ let end = std.num.min(o+n,p.d.len())
+ let i = o+at(p.d,o+2).to_u64()
+ let _ = index_at(p.d,mut i,end)
+ let tops = index_at(p.d,mut i,end)
+ p.texts=index_at(p.d,mut i,end)
+ p.common=index_at(p.d,mut i,end)
+ if tops.is_empty() { return }
+ let top = dict_at(p.d,tops[0])
+ let c = o+place(top,17,0)
+ p.chars=index_at(p.d,mut c,end)
+ if p.chars.is_empty() { return }
+ p.kind=2
+ p.count=p.chars.len()
+ p.cid=has_entry(top,1230)
+ if p.cid { let none:Vec<str> = []; let q = place(top,1230,1); p.order=if q>=391 { let i2 = q-391; if i2<p.texts.len() { latin(cut(p.d,p.texts[i2].a,p.texts[i2].n)) } else { "" } } else { "" }; let _ = none }
+ let own = entry_mat(top)
+ let base = own ?? mat(0.001,0.0,0.0,0.001,0.0,0.0)
+ let fds:Vec<Cut> = []
+ if p.cid { let a = o+place(top,1236,0); fds=index_at(p.d,mut a,end) }
+ if fds.is_empty() { fds.push(tops[0]) }
+ for f in fds {
+  let e = dict_at(p.d,f)
+  let sub:Vec<Cut> = []
+  let size = place(e,18,0)
+  let at0 = place(e,18,1)
+  if size>0 { let pr = dict_at(p.d,Cut{a:o+at0,n:size}); let s = place(pr,19,0); if s>0 { let a = o+at0+s; sub=index_at(p.d,mut a,end) } }
+  p.own.push(move sub)
+  p.mats.push(if p.cid { if entry_mat(e) is .Some(m) { if own.is_some() { times(m,base) } else { m } } else { base } } else { base })
+ }
+ if p.cid {
+  let s = o+place(top,1237,0)
+  let form = at(p.d,s)
+  if form==0 { for g in 0..p.count { p.pick.push(at(p.d,s+1+g)) } }
+  else if form==3 {
+   let r = be16(p.d,s+1)
+   for k in 0..r { let a = be16(p.d,s+3+k*3); let fd = at(p.d,s+5+k*3); let b = std.num.min(be16(p.d,s+6+k*3),p.count); while p.pick.len()<a { p.pick.push(0) }; for _ in a..std.num.max(a,b) { p.pick.push(fd) } }
+  }
+ }
+ // Which name, or which CID, every glyph has.
+ let cs = place(top,15,0)
+ p.set.push(0)
+ if cs>2 {
+  let s = o+cs
+  let form = at(p.d,s)
+  s+=1
+  if form==0 { while p.set.len()<p.count { p.set.push(be16(p.d,s).to_u16()); s+=2 } }
+  else { while p.set.len()<p.count && s<end { let a = be16(p.d,s); let l = if form==1 { at(p.d,s+2).to_u64() } else { be16(p.d,s+2) }; s+=if form==1 { 3 } else { 4 }; for k in 0..=l { if p.set.len()<p.count { p.set.push(((a+k)&0xffff).to_u16()) } } } }
+ } else if cs==0 { for g in 1..p.count { p.set.push(std.num.min(g,65535).to_u16()) } }
+ else { for g in 1..p.count { p.set.push(std.num.min(g,65535).to_u16()) } }
+ // The encoding inside the font.
+ if !p.cid {
+  p.code=Vec.filled<u32>(256,0)
+  let eo = place(top,16,0)
+  if eo<2 { let std_names = STANDARD.split(" "); for k in 0..std_names.len() { if std_names[k]!="-" { p.code[32+k]=p.named(std_names[k]) } } }
+  else {
+   let s = o+eo
+   let form = at(p.d,s)
+   let n2 = at(p.d,s+1).to_u64()
+   s+=2
+   if form&127==0 { for g in 1..=n2 { p.code[at(p.d,s).to_u64()]=g.to_u32(); s+=1 } }
+   else { let g:u32 = 1; for _ in 0..n2 { let a = at(p.d,s).to_u64(); let l = at(p.d,s+1).to_u64(); s+=2; for k in 0..=l { if a+k<256 { p.code[a+k]=g }; g+=1 } } }
+   if form&128!=0 { let m = at(p.d,s).to_u64(); s+=1; for _ in 0..m { let c2 = at(p.d,s).to_u64(); let sid = be16(p.d,s+1); s+=3; for g in 0..p.set.len() { if p.set[g].to_u64()==sid { p.code[c2]=g.to_u32(); break } } } }
+  }
+ }
+}
+fn Prog.sid(p:Prog,s:u64,own:Vec<str>) -> str { if s<391 { own[s].clone() } else if s-391<p.texts.len() { let c = p.texts[s-391]; latin(cut(p.d,c.a,c.n)) } else { "" } }
+// The glyph with this name, or 0.
+fn Prog.named(p:Prog,name:str) -> u32 {
+ if p.kind==3 { for i in 0..p.names.len() { if p.names[i]==name { return i.to_u32() } }; return 0xffffffff }
+ if p.kind==2 && !p.cid {
+  let sid:u64 = 0xffffff
+  let at0:u64 = 0
+  let k:u64 = 0
+  let end = CFF_NAMES.len()
+  while at0<end { let e = std.bytes.find_byte(CFF_NAMES,at0,end,' '); if same(cut(CFF_NAMES,at0,e-at0),name) { sid=k; break }; at0=e+1; k+=1 }
+  if sid==0xffffff { for j in 0..p.texts.len() { let c = p.texts[j]; if same(cut(p.d,c.a,c.n),name) { sid=391+j; break } } }
+  for g in 0..p.set.len() { if p.set[g].to_u64()==sid { return g.to_u32() } }
+ }
+ 0
+}
+struct Run { s:Vec<f64>, hints:u64, first:bool, done:bool, steps:u64, keep:Vec<f64>, flex:bool, pts:Vec<f64>, ps:Vec<f64>, wide:f64, has_wide:bool }
+fn Run.new() -> Run { Run{s:[],hints:0,first:true,done:false,steps:0,keep:Vec.filled<f64>(32,0.0),flex:false,pts:[],ps:[],wide:0.0,has_wide:false} }
+fn Run.pop(mut r:Run) -> f64 { r.s.try_pop() ?? 0.0 }
+@inline fn g(v:Vec<f64>,i:u64) -> f64 { if i<v.len() { v[i] } else { 0.0 } }
+fn width_first(mut r:Run,want:u64) -> u64 { let extra = r.first && r.s.len()>want; r.first=false; if extra { r.s.len()-want } else { 0 } }
+fn bias(n:u64) -> f64 { if n<1240 { 107.0 } else if n<33900 { 1131.0 } else { 32768.0 } }
+fn run2(p:Prog,c:Cut,fd:u64,mut r:Run,mut pen:Pen,deep:u64) {
+ if deep>12 { return }
+ let i = c.a
+ let end = std.num.min(c.a+c.n,p.d.len())
+ while i<end && !r.done {
+  r.steps+=1
+  if r.steps>200_000 { r.done=true; return }
+  let b = p.d[i].to_u64()
+  i+=1
+  if b>=32 || b==28 {
+   if r.s.len()>512 { r.done=true; return }
+   if b==28 { r.s.push(sbe16(p.d,i).to_f64()); i+=2 }
+   else if b<=246 { r.s.push(b.to_f64()-139.0) }
+   else if b<=250 { r.s.push((b.to_f64()-247.0)*256.0+at(p.d,i).to_f64()+108.0); i+=1 }
+   else if b<=254 { r.s.push(0.0-(b.to_f64()-251.0)*256.0-at(p.d,i).to_f64()-108.0); i+=1 }
+   else { let v = be32(p.d,i).to_f64(); r.s.push((if v>=2147483648.0 { v-4294967296.0 } else { v })/65536.0); i+=4 }
+   continue
+  }
+  let n = r.s.len()
+  if b==1 || b==3 || b==18 || b==23 { r.first=false; r.hints+=n/2; r.s.clear() }
+  else if b==19 || b==20 { r.first=false; r.hints+=n/2; r.s.clear(); i+=(r.hints+7)/8 }
+  else if b==21 { let k = width_first(mut r,2); pen.step(g(r.s,k),g(r.s,k+1)); r.s.clear() }
+  else if b==22 { let k = width_first(mut r,1); pen.step(g(r.s,k),0.0); r.s.clear() }
+  else if b==4 { let k = width_first(mut r,1); pen.step(0.0,g(r.s,k)); r.s.clear() }
+  else if b==5 { let k:u64 = 0; while k+1<n { pen.by(r.s[k],r.s[k+1]); k+=2 }; r.s.clear() }
+  else if b==6 || b==7 { let flat = b==6; for k in 0..n { if flat { pen.by(r.s[k],0.0) } else { pen.by(0.0,r.s[k]) }; flat=!flat }; r.s.clear() }
+  else if b==8 || b==24 { let k:u64 = 0; while k+5<n { pen.bend(r.s[k],r.s[k+1],r.s[k+2],r.s[k+3],r.s[k+4],r.s[k+5]); k+=6 }; if b==24 && k+1<n { pen.by(r.s[k],r.s[k+1]) }; r.s.clear() }
+  else if b==25 { let k:u64 = 0; while k+7<n { pen.by(r.s[k],r.s[k+1]); k+=2 }; if k+5<n { pen.bend(r.s[k],r.s[k+1],r.s[k+2],r.s[k+3],r.s[k+4],r.s[k+5]) }; r.s.clear() }
+  else if b==26 { let k:u64 = 0; let d = if n%4==1 { k=1; g(r.s,0) } else { 0.0 }; while k+3<n { pen.bend(d,r.s[k],r.s[k+1],r.s[k+2],0.0,r.s[k+3]); d=0.0; k+=4 }; r.s.clear() }
+  else if b==27 { let k:u64 = 0; let d = if n%4==1 { k=1; g(r.s,0) } else { 0.0 }; while k+3<n { pen.bend(r.s[k],d,r.s[k+1],r.s[k+2],r.s[k+3],0.0); d=0.0; k+=4 }; r.s.clear() }
+  else if b==30 || b==31 {
+   let flat = b==31
+   let k:u64 = 0
+   while k+3<n {
+    let last = if n-k==5 { r.s[k+4] } else { 0.0 }
+    if flat { pen.bend(r.s[k],0.0,r.s[k+1],r.s[k+2],last,r.s[k+3]) } else { pen.bend(0.0,r.s[k],r.s[k+1],r.s[k+2],r.s[k+3],last) }
+    flat=!flat
+    k+=4
+   }
+   r.s.clear()
+  }
+  else if b==10 { let k = r.pop(); if fd<p.own.len() { let v = k+bias(p.own[fd].len()); if v>=0.0 && v<p.own[fd].len().to_f64() { run2(p,p.own[fd][v.to_u64()],fd,mut r,mut pen,deep+1) } } }
+  else if b==29 { let k = r.pop()+bias(p.common.len()); if k>=0.0 && k<p.common.len().to_f64() { run2(p,p.common[k.to_u64()],fd,mut r,mut pen,deep+1) } }
+  else if b==11 { return }
+  else if b==14 {
+   r.done=true
+   if n>=4 && deep<11 {
+    // An accented letter made of two others, by their standard codes.
+    let k = n-4
+    let names = STANDARD.split(" ")
+    let dx = r.s[k]
+    let dy = r.s[k+1]
+    let bc = r.s[k+2]
+    let ac = r.s[k+3]
+    pen.shut()
+    for (code,x,y) in [(bc,0.0f64,0.0f64),(ac,dx,dy)] { if code>=32.0 && code<256.0 { let gl = p.named(names[code.to_u64()-32]).to_u64(); if gl>0 && gl<p.chars.len() { pen.x=x; pen.y=y; let r2 = Run.new(); run2(p,p.chars[gl],fd,mut r2,mut pen,11); pen.shut() } } }
+   }
+   return
+  }
+  else if b==12 {
+   let e = at(p.d,i)
+   i+=1
+   if e==35 && n>=12 { pen.bend(r.s[0],r.s[1],r.s[2],r.s[3],r.s[4],r.s[5]); pen.bend(r.s[6],r.s[7],r.s[8],r.s[9],r.s[10],r.s[11]); r.s.clear() }
+   else if e==34 && n>=7 { pen.bend(r.s[0],0.0,r.s[1],r.s[2],r.s[3],0.0); pen.bend(r.s[4],0.0,r.s[5],0.0-r.s[2],r.s[6],0.0); r.s.clear() }
+   else if e==36 && n>=9 { let y = r.s[1]+r.s[3]+r.s[7]; pen.bend(r.s[0],r.s[1],r.s[2],r.s[3],r.s[4],0.0); pen.bend(r.s[5],0.0,r.s[6],r.s[7],r.s[8],0.0-y); r.s.clear() }
+   else if e==37 && n>=11 {
+    let x = r.s[0]+r.s[2]+r.s[4]+r.s[6]+r.s[8]
+    let y = r.s[1]+r.s[3]+r.s[5]+r.s[7]+r.s[9]
+    pen.bend(r.s[0],r.s[1],r.s[2],r.s[3],r.s[4],r.s[5])
+    if x.abs()>y.abs() { pen.bend(r.s[6],r.s[7],r.s[8],r.s[9],r.s[10],0.0-y) } else { pen.bend(r.s[6],r.s[7],r.s[8],r.s[9],0.0-x,r.s[10]) }
+    r.s.clear()
+   } else { sums(mut r,e) }
+  }
+  else { r.s.clear() }
+ }
+}
+fn yes(b:bool) -> f64 { if b { 1.0 } else { 0.0 } }
+fn sums(mut r:Run,e:u8) {
+ if e==3 || e==4 || e==10 || e==11 || e==12 || e==15 || e==24 {
+  let b = r.pop()
+  let a = r.pop()
+  r.s.push(if e==3 { yes(a!=0.0 && b!=0.0) } else if e==4 { yes(a!=0.0 || b!=0.0) } else if e==10 { a+b } else if e==11 { a-b } else if e==12 { if b==0.0 { 0.0 } else { a/b } } else if e==15 { yes(a==b) } else { a*b })
+ }
+ else if e==5 { let a = r.pop(); r.s.push(yes(a==0.0)) }
+ else if e==9 { let a = r.pop(); r.s.push(a.abs()) }
+ else if e==14 { let a = r.pop(); r.s.push(0.0-a) }
+ else if e==18 { let _ = r.pop() }
+ else if e==20 { let k = r.pop(); let v = r.pop(); if k>=0.0 && k<32.0 { r.keep[k.to_u64()]=v } }
+ else if e==21 { let k = r.pop(); r.s.push(if k>=0.0 && k<32.0 { r.keep[k.to_u64()] } else { 0.0 }) }
+ else if e==22 { let d = r.pop(); let c = r.pop(); let b = r.pop(); let a = r.pop(); r.s.push(if c<=d { a } else { b }) }
+ else if e==23 { r.s.push(0.5) }
+ else if e==26 { let a = r.pop(); r.s.push(if a>0.0 { a.sqrt() } else { 0.0 }) }
+ else if e==27 { let a = r.pop(); r.s.push(a); r.s.push(a) }
+ else if e==28 { let b = r.pop(); let a = r.pop(); r.s.push(b); r.s.push(a) }
+ else if e==29 { let k = r.pop(); let n = r.s.len(); let j = if k<0.0 { 0 } else { std.f64.min(k,1.0e6).to_u64() }; r.s.push(if j<n { r.s[n-1-j] } else { 0.0 }) }
+ else if e==30 {
+  let j = r.pop().to_i64()
+  let n = std.f64.clamp(r.pop(),0.0,512.0).to_u64()
+  let l = r.s.len()
+  if n>0 && n<=l { let old = r.s.slice(l-n,l); for i in 0..n { let t = (i.to_i64()+j)%n.to_i64(); r.s[l-n+(if t<0 { t+n.to_i64() } else { t }).to_u64()]=old[i] } }
+ }
+ else { r.s.clear() }
+}
+// Type 1
+fn unveil(d:[u8],key:u32,drop:u64) -> Vec<u8> {
+ let r = key
+ let out = Vec.with_capacity_u8(d.len())
+ for i in 0..d.len() { let c = d[i].to_u32(); if i>=drop { out.push((c^r>>8).to_u8()) }; r=((c+r)*52845+22719)&0xffff }
+ out
+}
+fn read_type1(move d:Vec<u8>) -> Prog {
+ let p = no_prog()
+ // Segments with headers are joined to plain bytes first.
+ if at(d,0)==0x80 {
+  let out:Vec<u8> = []
+  let i:u64 = 0
+  while at(d,i)==0x80 && at(d,i+1)<3 && i<d.len() { let n = at(d,i+2).to_u64()|at(d,i+3).to_u64()<<8|at(d,i+4).to_u64()<<16|at(d,i+5).to_u64()<<24; out.push_bytes(cut(d,i+6,n)); i+=6+n }
+  d=move out
+ }
+ let e = find(d,0,d.len(),"eexec")
+ let head = cut(d,0,e).to_vec()
+ let k = std.num.min(e+5,d.len())
+ while k<d.len() && is_space(d[k]) { k+=1 }
+ let tail = cut(d,k,d.len())
+ let hex = tail.len()>=4
+ for j in 0u64..4 { if hex_of(at(tail,j))>15 && !is_space(at(tail,j)) { hex=false } }
+ let z:u64 = 0
+ let open = if e>=d.len() { d.clone() } else if hex { unveil(read_hex(tail,mut z),55665,4) } else { unveil(tail,55665,4) }
+ // The matrix and the built-in encoding, both in the clear part.
+ let fm = find(head,0,head.len(),"/FontMatrix")
+ if fm<head.len() { let j = fm+11; let v = read_obj(head,mut j,0,false); if v is .List(l) { let m = numbers(l); if m.len()>=6 && m[0]!=0.0 { p.m=mat(m[0],m[1],m[2],m[3],m[4],m[5]) } } }
+ p.codes=Vec.filled<str>(256,"")
+ let en = find(head,0,head.len(),"/Encoding")
+ if en<head.len() {
+  let j = en+9
+  skip_space(head,mut j)
+  if has(head,j,"StandardEncoding") { let s = STANDARD.split(" "); for q in 0..s.len() { if s[q]!="-" { p.codes[32+q]=s[q].clone() } } }
+  else {
+   while j<head.len() {
+    let o = read_obj(head,mut j,0,false)
+    if o is .End { break }
+    if o is .Word(w) {
+     if w=="def" || w=="readonly" { break }
+     if w=="dup" { let c = read_obj(head,mut j,0,false); let nm = read_obj(head,mut j,0,false); if c is .Num(v) { if v>=0.0 && v<256.0 && nm is .Name(s) { p.codes[v.to_u64()]=s.clone() } } }
+    }
+   }
+  }
+ }
+ let li = find(open,0,open.len(),"/lenIV")
+ if li<open.len() { let j = li+6; let v = num_of(read_obj(open,mut j,0,false),4.0); p.len_iv=if v<0.0 { 99 } else { std.f64.min(v,64.0).to_u64() } }
+ let raw:Vec<u8> = []
+ let subs:Vec<Cut> = []
+ let j = find(open,0,open.len(),"/Subrs")
+ let cs = find(open,0,open.len(),"/CharStrings")
+ if j<open.len() {
+  j+=6
+  while j<open.len() && (j<cs || cs>=open.len()) {
+   let q = find(open,j,open.len(),"dup")
+   if q>=open.len() || (cs<open.len() && q>cs && j<cs) { break }
+   j=q+3
+   let a = read_obj(open,mut j,0,false)
+   let b = read_obj(open,mut j,0,false)
+   if !is_num(a) || !is_num(b) { continue }
+   skip_word(open,mut j)
+   let n = count_of(b)
+   let i = count_of(a)
+   if i>100_000 { break }
+   while subs.len()<=i { subs.push(Cut{a:0,n:0}) }
+   let c = plain_chars(cut(open,j,n),p.len_iv)
+   subs[i]=Cut{a:raw.len(),n:c.len()}
+   raw.push_bytes(c)
+   j=std.num.min(j+n,open.len())
+  }
+ }
+ j=if cs<open.len() { cs+12 } else { open.len() }
+ while j<open.len() {
+  let c = open[j]
+  if c=='/' {
+   j+=1
+   let nm = read_name(open,mut j)
+   let n = read_obj(open,mut j,0,false)
+   if !is_num(n) { continue }
+   skip_word(open,mut j)
+   let l = count_of(n)
+   let q = plain_chars(cut(open,j,l),p.len_iv)
+   p.chars.push(Cut{a:raw.len(),n:q.len()})
+   p.names.push(move nm)
+   raw.push_bytes(q)
+   j=std.num.min(j+l,open.len())
+  } else if has(open,j,"end") && !p.chars.is_empty() && !is_plain(at(open,j+3)) { break } else { j+=1 }
+ }
+ p.own.push(move subs)
+ p.d=move raw
+ p.count=p.chars.len()
+ if p.count>0 { p.kind=3 }
+ p
+}
+fn plain_chars(d:[u8],iv:u64) -> Vec<u8> { if iv==99 { d.to_vec() } else { unveil(d,4330,iv) } }
+// Past the word that announces the bytes, RD or -| or whatever the font calls it, and the one space behind it.
+fn skip_word(d:[u8],mut j:u64) { while j<d.len() && is_space(d[j]) { j+=1 }; while j<d.len() && !is_space(d[j]) { j+=1 }; j+=1 }
+fn run1(p:Prog,c:Cut,mut r:Run,mut pen:Pen,deep:u64) {
+ if deep>12 { return }
+ let i = c.a
+ let end = std.num.min(c.a+c.n,p.d.len())
+ while i<end && !r.done {
+  r.steps+=1
+  if r.steps>200_000 { r.done=true; return }
+  let b = p.d[i].to_u64()
+  i+=1
+  if b>=32 {
+   if r.s.len()>512 { r.done=true; return }
+   if b<=246 { r.s.push(b.to_f64()-139.0) }
+   else if b<=250 { r.s.push((b.to_f64()-247.0)*256.0+at(p.d,i).to_f64()+108.0); i+=1 }
+   else if b<=254 { r.s.push(0.0-(b.to_f64()-251.0)*256.0-at(p.d,i).to_f64()-108.0); i+=1 }
+   else { let v = be32(p.d,i).to_f64(); r.s.push(if v>=2147483648.0 { v-4294967296.0 } else { v }); i+=4 }
+   continue
+  }
+  if b==13 { pen.x+=g(r.s,0); r.wide=g(r.s,1); r.has_wide=true; r.s.clear() }
+  else if b==21 || b==22 || b==4 {
+   let dx = if b==4 { 0.0 } else { g(r.s,0) }
+   let dy = if b==22 { 0.0 } else if b==4 { g(r.s,0) } else { g(r.s,1) }
+   if r.flex { r.pts.push(dx); r.pts.push(dy) } else { pen.step(dx,dy) }
+   r.s.clear()
+  }
+  else if b==5 { pen.by(g(r.s,0),g(r.s,1)); r.s.clear() }
+  else if b==6 { pen.by(g(r.s,0),0.0); r.s.clear() }
+  else if b==7 { pen.by(0.0,g(r.s,0)); r.s.clear() }
+  else if b==8 { pen.bend(g(r.s,0),g(r.s,1),g(r.s,2),g(r.s,3),g(r.s,4),g(r.s,5)); r.s.clear() }
+  else if b==30 { pen.bend(0.0,g(r.s,0),g(r.s,1),g(r.s,2),g(r.s,3),0.0); r.s.clear() }
+  else if b==31 { pen.bend(g(r.s,0),0.0,g(r.s,1),g(r.s,2),0.0,g(r.s,3)); r.s.clear() }
+  else if b==9 { let x = pen.x; let y = pen.y; pen.shut(); pen.x=x; pen.y=y; r.s.clear() }
+  else if b==10 { let k = r.pop(); if !p.own.is_empty() { if k>=0.0 && k<p.own[0].len().to_f64() { run1(p,p.own[0][k.to_u64()],mut r,mut pen,deep+1) } } }
+  else if b==11 { return }
+  else if b==14 { r.done=true; return }
+  else if b==12 {
+   let e = at(p.d,i)
+   i+=1
+   if e==12 { let y = r.pop(); let x = r.pop(); r.s.push(if y==0.0 { 0.0 } else { x/y }) }
+   else if e==16 {
+    let which = r.pop().to_i64()
+    let n = std.f64.clamp(r.pop(),0.0,64.0).to_u64()
+    let args:Vec<f64> = []
+    for _ in 0..n { args.push(r.pop()) }
+    if which==1 { r.flex=true; r.pts.clear() }
+    else if which==0 {
+     r.flex=false
+     if r.pts.len()>=14 {
+      let q = r.pts.clone()
+      pen.bend(q[0]+q[2],q[1]+q[3],q[4],q[5],q[6],q[7])
+      pen.bend(q[8],q[9],q[10],q[11],q[12],q[13])
+     }
+     r.ps=[pen.y,pen.x]
+    }
+    else if which==3 { r.ps=[3.0] }
+    else if which!=2 { r.ps=[]; for a in args { r.ps.push(a) } }
+   }
+   else if e==17 { let v = r.ps.try_pop() ?? 0.0; r.s.push(v) }
+   else if e==33 { if !r.flex && r.pts.is_empty() { pen.x=g(r.s,0); pen.y=g(r.s,1) }; r.s.clear() }
+   else if e==7 { pen.x+=g(r.s,0); pen.y+=g(r.s,1); r.wide=g(r.s,2); r.has_wide=true; r.s.clear() }
+   else if e==6 {
+    let asb = g(r.s,0)
+    let adx = g(r.s,1)
+    let ady = g(r.s,2)
+    let bc = g(r.s,3)
+    let ac = g(r.s,4)
+    let sbx = pen.x
+    r.done=true
+    let names = STANDARD.split(" ")
+    if deep<11 { for (code,x,y) in [(bc,0.0f64,0.0f64),(ac,sbx-asb+adx,ady)] { if code>=32.0 && code<256.0 { let gl = p.named(names[code.to_u64()-32]).to_u64(); if gl<p.chars.len() { pen.x=x; pen.y=y; let r2 = Run.new(); run1(p,p.chars[gl],mut r2,mut pen,11); pen.shut() } } } }
+    return
+   }
+   else { r.s.clear() }
+  }
+  else { r.s.clear() }
+ }
+}

@@ -8,15 +8,15 @@ text{font-size:22px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont
 </style>
 <g transform="translate(0 0)">
 <text class="heading" x="0" y="24">App size</text>
-<text y="61">Tern</text><text x="798" y="61" text-anchor="end">2.34 MB</text>
+<text y="61">Tern 0.5.0</text><text x="798" y="61" text-anchor="end">4.14 MB</text>
 <rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
-<rect class="tern" x="182" y="46" width="0.6392" height="13" rx="6.5"/>
+<rect class="tern" x="182" y="46" width="1.1317" height="13" rx="6.5"/>
 <text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">1.78 GB</text>
 <rect class="acrobat" x="182" y="79" width="487" height="13" rx="6.5"/>
 </g>
 <g transform="translate(0 125)">
 <text class="heading" x="0" y="24">Memory with the PDF open</text>
-<text y="61">Tern</text><text x="798" y="61" text-anchor="end">200 MiB</text>
+<text y="61">Tern 0.4.0</text><text x="798" y="61" text-anchor="end">200 MiB</text>
 <rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
 <rect class="tern" x="182" y="46" width="100.7005" height="13" rx="6.5"/>
 <text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">968 MiB</text>
@@ -24,7 +24,7 @@ text{font-size:22px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont
 </g>
 <g transform="translate(0 250)">
 <text class="heading" x="0" y="24">Time to first-page text</text>
-<text y="61">Tern</text><text x="798" y="61" text-anchor="end">390 ms</text>
+<text y="61">Tern 0.4.0</text><text x="798" y="61" text-anchor="end">390 ms</text>
 <rect class="base" x="182" y="46" width="487" height="13" rx="6.5"/>
 <rect class="tern" x="182" y="46" width="256.5516" height="13" rx="6.5"/>
 <text y="94">Adobe Acrobat</text><text x="798" y="94" text-anchor="end">741 ms</text>

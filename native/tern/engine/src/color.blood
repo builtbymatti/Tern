@@ -1,0 +1,357 @@
+namespace engine
+// Functions and colours. Every colour ends as sRGB the moment it is chosen, so nothing after this knows about colour spaces.
+enum Func {
+ Table{lo:Vec<f64>, hi:Vec<f64>, rl:Vec<f64>, rh:Vec<f64>, size:Vec<u64>, el:Vec<f64>, eh:Vec<f64>, dl:Vec<f64>, dh:Vec<f64>, v:Vec<f32>, n:u64},
+ Power{lo:f64, hi:f64, a:Vec<f64>, b:Vec<f64>, e:f64},
+ Chain{lo:f64, hi:f64, parts:Vec<Func>, cuts:Vec<f64>, enc:Vec<f64>},
+ Calc{lo:Vec<f64>, hi:Vec<f64>, rl:Vec<f64>, rh:Vec<f64>, code:Vec<Step>},
+ Many{parts:Vec<Func>},
+ Same,
+}
+@derive(Copy)
+struct Step { op:u8, v:f64, to:u32 }
+fn evens(v:Vec<f64>,odd:u64) -> Vec<f64> { let out:Vec<f64> = []; let i = odd; while i<v.len() { out.push(v[i]); i+=2 }; out }
+fn read_func(f:File,mut k:Keep,o:Obj,deep:u64) -> Func {
+ if deep>8 { return .Same }
+ let o2 = f.real(mut k,o)
+ if o2 is .List(l) { let parts:Vec<Func> = []; for x in l { parts.push(read_func(f,mut k,x,deep+1)) }; return .Many(move parts) }
+ let d = dict_of(o2.clone())
+ if d.keys.len()<2 { return .Same }
+ let dom = f.nums(mut k,d,"Domain")
+ let ran = f.nums(mut k,d,"Range")
+ let lo = evens(dom,0)
+ let hi = evens(dom,1)
+ let rl = evens(ran,0)
+ let rh = evens(ran,1)
+ let kind = f.int(mut k,d,"FunctionType",-1)
+ if kind==0 {
+  let size:Vec<u64> = []
+  for x in f.nums(mut k,d,"Size") { size.push(std.f64.clamp(x,1.0,100000.0).to_u64()) }
+  let bits = f.count(mut k,d,"BitsPerSample")
+  let n = rl.len()
+  if n==0 || size.is_empty() || lo.len()<size.len() || size.len()>8 || bits==0 || bits>32 { return .Same }
+  let total = n
+  for x in size { total*=x; if total>16_000_000 { return .Same } }
+  let enc = f.nums(mut k,d,"Encode")
+  let dec = f.nums(mut k,d,"Decode")
+  if enc.len()<size.len()*2 { enc=[]; for x in size { enc.push(0.0); enc.push(x.to_f64()-1.0) } }
+  if dec.len()<n*2 { dec=ran.clone() }
+  let raw = f.data(mut k,o2)
+  let v:Vec<f32> = Vec.with_capacity(total)
+  let most = ((1u64<<bits)-1).to_f64()
+  for i in 0..total { v.push((bits_at(raw,i*bits,bits).to_f64()/most).to_f32()) }
+  return .Table{lo:move lo,hi:move hi,rl:move rl,rh:move rh,size:move size,el:evens(enc,0),eh:evens(enc,1),dl:evens(dec,0),dh:evens(dec,1),v:move v,n:n}
+ }
+ if kind==2 {
+  let a = f.nums(mut k,d,"C0")
+  let b = f.nums(mut k,d,"C1")
+  if a.is_empty() { a=[0.0] }
+  if b.is_empty() { b=[1.0] }
+  return .Power{lo:g(dom,0),hi:if dom.len()>1 { dom[1] } else { 1.0 },a:move a,b:move b,e:f.num(mut k,d,"N",1.0)}
+ }
+ if kind==3 {
+  let parts:Vec<Func> = []
+  let list = f.val(mut k,d,"Functions")
+  if list is .List(l) { for x in l { parts.push(read_func(f,mut k,x,deep+1)) } }
+  if parts.is_empty() { return .Same }
+  let cuts = f.nums(mut k,d,"Bounds")
+  let enc = f.nums(mut k,d,"Encode")
+  while cuts.len()+1<parts.len() { cuts.push(1.0) }
+  while enc.len()<parts.len()*2 { enc.push(0.0); enc.push(1.0) }
+  return .Chain{lo:g(dom,0),hi:if dom.len()>1 { dom[1] } else { 1.0 },parts:move parts,cuts:move cuts,enc:move enc}
+ }
+ if kind==4 {
+  let src = f.data(mut k,o2)
+  let code:Vec<Step> = []
+  let i:u64 = 0
+  skip_space(src,mut i)
+  if at(src,i)=='{' { i+=1 }
+  compile(src,mut i,mut code,0)
+  return .Calc{lo:move lo,hi:move hi,rl:move rl,rh:move rh,code:move code}
+ }
+ .Same
+}
+fn bits_at(d:[u8],bit:u64,n:u64) -> u64 {
+ if n==8 { return at(d,bit/8).to_u64() }
+ let v:u64 = 0
+ let left = n
+ let p = bit
+ while left>0 { let have = 8-p%8; let t = std.num.min(have,left); v=v<<t|at(d,p/8).to_u64()>>(have-t)&((1u64<<t)-1); p+=t; left-=t }
+ v
+}
+const CALC:[str;42] = ["abs","add","and","atan","bitshift","ceiling","copy","cos","cvi","cvr","div","dup","eq","exch","exp","false","floor","ge","gt","idiv","index","le","ln","log","lt","mod","mul","ne","neg","not","or","pop","roll","round","sin","sqrt","sub","true","truncate","xor","if","ifelse"]
+// Blocks become jumps: `{a} if` is "skip a when false", `{a} {b} ifelse` the same with a second part.
+fn compile(d:[u8],mut i:u64,mut code:Vec<Step>,deep:u64) {
+ let blocks:Vec<(u64,u64)> = []
+ while i<d.len() && deep<32 && code.len()<20000 {
+  skip_space(d,mut i)
+  let c = at(d,i)
+  if c=='}' || i>=d.len() { i+=1; return }
+  if c=='{' {
+   i+=1
+   let from = code.len()
+   code.push(Step{op:100,v:0.0,to:0})
+   compile(d,mut i,mut code,deep+1)
+   code.push(Step{op:101,v:0.0,to:0})
+   blocks.push((from,code.len()))
+   continue
+  }
+  let o = read_obj(d,mut i,0,false)
+  if o is .Num(v) { code.push(Step{op:99,v:v,to:0}) }
+  else if o is .Flag(b) { code.push(Step{op:99,v:yes(b),to:0}) }
+  else if o is .Word(w) {
+   if w=="if" && blocks.len()>0 { let (a,b) = blocks[blocks.len()-1]; blocks.clear(); code[a]=Step{op:100,v:0.0,to:b.to_u32()}; code[b-1]=Step{op:101,v:0.0,to:b.to_u32()} }
+   else if w=="ifelse" && blocks.len()>1 {
+    let (a,b) = blocks[blocks.len()-2]
+    let (a2,b2) = blocks[blocks.len()-1]
+    blocks.clear()
+    code[a]=Step{op:100,v:0.0,to:(a2+1).to_u32()}
+    code[b-1]=Step{op:101,v:0.0,to:b2.to_u32()}
+    code[a2]=Step{op:101,v:0.0,to:b2.to_u32()}
+    code[b2-1]=Step{op:101,v:0.0,to:b2.to_u32()}
+   } else { for q in 0u64..40 { if CALC[q]==w { code.push(Step{op:q.to_u8(),v:0.0,to:0}); break } } }
+  } else if o is .End { return }
+ }
+}
+fn calc(code:Vec<Step>,mut r:Run) {
+ let i:u64 = 0
+ let steps:u64 = 0
+ while i<code.len() && steps<100_000 {
+  let c = code[i]
+  steps+=1
+  i+=1
+  if c.op==99 { if r.s.len()<200 { r.s.push(c.v) }; continue }
+  if c.op==100 { let a = r.pop(); if a==0.0 { i=std.num.max(c.to.to_u64(),i) }; continue }
+  if c.op==101 { i=std.num.max(c.to.to_u64(),i); continue }
+  let op = c.op
+  if op==0 { let a = r.pop(); r.s.push(a.abs()) }
+  else if op==1 || op==3 || op==10 || op==14 || op==19 || op==25 || op==26 || op==36 || op==12 || op==17 || op==18 || op==21 || op==24 || op==27 || op==2 || op==30 || op==39 || op==4 {
+   let b = r.pop()
+   let a = r.pop()
+   let v = if op==1 { a+b } else if op==3 { let t = std.f64.atan2(a,b)*57.29577951308232; if t<0.0 { t+360.0 } else { t } } else if op==10 { if b==0.0 { 0.0 } else { a/b } } else if op==14 { std.f64.pow(a,b) } else if op==19 { if whole(b)==0 { 0.0 } else { (whole(a)/whole(b)).to_f64() } } else if op==25 { if whole(b)==0 { 0.0 } else { (whole(a)%whole(b)).to_f64() } }
+    else if op==26 { a*b } else if op==36 { a-b } else if op==12 { yes(a==b) } else if op==17 { yes(a>=b) } else if op==18 { yes(a>b) } else if op==21 { yes(a<=b) } else if op==24 { yes(a<b) } else if op==27 { yes(a!=b) } else if op==2 { (whole(a)&whole(b)).to_f64() } else if op==30 { (whole(a)|whole(b)).to_f64() } else if op==39 { (whole(a)^whole(b)).to_f64() }
+    else { let s = whole(b); if s>=0 && s<32 { (whole(a)*(1i64<<s)).to_f64() } else if s<0 && s> -32 { (whole(a)>>(0-s)).to_f64() } else { 0.0 } }
+   r.s.push(if v==v { v } else { 0.0 })
+  }
+  else if op==5 { let a = r.pop(); r.s.push(a.ceil()) }
+  else if op==6 { let n = std.f64.clamp(r.pop(),0.0,100.0).to_u64(); let l = r.s.len(); if n<=l && l+n<200 { for q in 0..n { let x = r.s[l-n+q]; r.s.push(x) } } }
+  else if op==7 { let a = r.pop(); r.s.push((a*0.017453292519943295).cos()) }
+  else if op==34 { let a = r.pop(); r.s.push((a*0.017453292519943295).sin()) }
+  else if op==8 || op==38 { let a = r.pop(); r.s.push(whole(a).to_f64()) }
+  else if op==9 {}
+  else if op==11 { let a = r.pop(); r.s.push(a); r.s.push(a) }
+  else if op==13 { let b = r.pop(); let a = r.pop(); r.s.push(b); r.s.push(a) }
+  else if op==15 { r.s.push(0.0) }
+  else if op==37 { r.s.push(1.0) }
+  else if op==16 { let a = r.pop(); r.s.push(a.floor()) }
+  else if op==33 { let a = r.pop(); r.s.push((a+0.5).floor()) }
+  else if op==20 { let n = std.f64.clamp(r.pop(),0.0,1000.0).to_u64(); let l = r.s.len(); r.s.push(if n<l { r.s[l-1-n] } else { 0.0 }) }
+  else if op==22 { let a = r.pop(); r.s.push(if a>0.0 { a.ln() } else { 0.0 }) }
+  else if op==23 { let a = r.pop(); r.s.push(if a>0.0 { a.log10() } else { 0.0 }) }
+  else if op==28 { let a = r.pop(); r.s.push(0.0-a) }
+  else if op==29 { let a = r.pop(); r.s.push(if a==0.0 { 1.0 } else if a==1.0 { 0.0 } else { (-1-whole(a)).to_f64() }) }
+  else if op==31 { let _ = r.pop() }
+  else if op==32 { sums(mut r,30) }
+  else if op==35 { let a = r.pop(); r.s.push(if a>0.0 { a.sqrt() } else { 0.0 }) }
+ }
+}
+fn whole(v:f64) -> i64 { if v==v { std.f64.clamp(v,-2147483648.0,2147483647.0).to_i64() } else { 0 } }
+fn run_func(f:Func,x:Vec<f64>) -> Vec<f64> {
+ match f {
+  .Same => x.clone(),
+  .Many(parts) => { let out:Vec<f64> = []; for p in parts { let v = run_func(p,x); out.push(g(v,0)) }; out },
+  .Power{lo,hi,a,b,e} => {
+   let t = std.f64.clamp(g(x,0),std.f64.min(lo,hi),std.f64.max(lo,hi))
+   let q = if e==1.0 { t } else if t<=0.0 { if e==0.0 { 1.0 } else { 0.0 } } else { std.f64.pow(t,e) }
+   let out:Vec<f64> = []
+   for i in 0..a.len() { out.push(a[i]+q*(g(b,i)-a[i])) }
+   out
+  },
+  .Chain{lo,hi,parts,cuts,enc} => {
+   let t = std.f64.clamp(g(x,0),std.f64.min(lo,hi),std.f64.max(lo,hi))
+   let i:u64 = 0
+   while i+1<parts.len() && t>=cuts[i] { i+=1 }
+   let a = if i==0 { lo } else { cuts[i-1] }
+   let b = if i+1==parts.len() { hi } else { cuts[i] }
+   let u = if b==a { enc[i*2] } else { enc[i*2]+(t-a)/(b-a)*(enc[i*2+1]-enc[i*2]) }
+   let one:Vec<f64> = [u]
+   run_func(parts[i],one)
+  },
+  .Calc{lo,hi,rl,rh,code} => {
+   let r = Run.new()
+   for i in 0..std.num.min(x.len(),lo.len()) { r.s.push(std.f64.clamp(x[i],lo[i],std.f64.max(lo[i],g(hi,i)))) }
+   calc(code,mut r)
+   let n = rl.len()
+   let l = r.s.len()
+   let out:Vec<f64> = []
+   for i in 0..n { let v = if l>=n { r.s[l-n+i] } else { g(r.s,i) }; out.push(std.f64.clamp(v,rl[i],std.f64.max(rl[i],g(rh,i)))) }
+   out
+  },
+  .Table{lo,hi,rl,rh,size,el,eh,dl,dh,v,n} => {
+   let m = size.len()
+   let base:Vec<u64> = []
+   let frac:Vec<f64> = []
+   for i in 0..m {
+    let a = lo[i]
+    let b = g(hi,i)
+    let t = std.f64.clamp(g(x,i),std.f64.min(a,b),std.f64.max(a,b))
+    let e = if a==b { el[i] } else { el[i]+(t-a)/(b-a)*(eh[i]-el[i]) }
+    let c = std.f64.clamp(e,0.0,size[i].to_f64()-1.0)
+    let q = std.f64.min(c.floor(),std.f64.max(size[i].to_f64()-2.0,0.0))
+    base.push(q.to_u64())
+    frac.push(c-q)
+   }
+   let out = Vec.filled<f64>(n,0.0)
+   for corner in 0..1u64<<m {
+    let w:f64 = 1.0
+    let at0:u64 = 0
+    let step:u64 = 1
+    for i in 0..m { let up = corner>>i&1; w*=if up==1 { frac[i] } else { 1.0-frac[i] }; at0+=std.num.min(base[i]+up,size[i]-1)*step; step*=size[i] }
+    if w>0.0 { for j in 0..n { out[j]+=w*v[at0*n+j].to_f64() } }
+   }
+   for j in 0..n { out[j]=std.f64.clamp(g(dl,j)+out[j]*(g(dh,j)-g(dl,j)),rl[j],std.f64.max(rl[j],g(rh,j))) }
+   out
+  },
+ }
+}
+enum Space { Gray, Rgb, Cmyk, Cal{n:u64, g:Vec<f64>, m:Vec<f64>}, Lab{w:Vec<f64>, r:Vec<f64>}, Card{base:Box<Space>, table:Vec<u32>}, Ink{n:u64, alt:Box<Space>, f:Func, none:bool}, Pattern{base:Box<Space>} }
+fn parts_of(s:Space) -> u64 { match s { .Gray => 1, .Rgb => 3, .Cmyk => 4, .Cal{n,..} => n, .Lab{..} => 3, .Card{..} => 1, .Ink{n,..} => n, .Pattern(b) => parts_of(b.view()) } }
+fn first_color(s:Space) -> Vec<f64> { match s { .Cmyk => [0.0,0.0,0.0,1.0], .Ink{n,..} => Vec.filled<f64>(n,1.0), .Pattern(_) => [], _ => Vec.filled<f64>(parts_of(s),0.0) } }
+fn space_named(n:str) -> Option<Space> {
+ if n=="DeviceGray" || n=="G" || n=="CalGray" { return .Some(Space.Gray) }
+ if n=="DeviceRGB" || n=="RGB" || n=="CalRGB" { return .Some(Space.Rgb) }
+ if n=="DeviceCMYK" || n=="CMYK" { return .Some(Space.Cmyk) }
+ if n=="Pattern" { return .Some(Space.Pattern(Box.new(Space.Gray))) }
+ .None
+}
+fn read_space(f:File,mut k:Keep,res:Dict,o:Obj,deep:u64) -> Space {
+ if deep>8 { return .Gray }
+ let o2 = f.real(mut k,o)
+ if o2 is .Name(n) {
+  if space_named(n) is .Some(s) { return s.clone() }
+  let cs = f.dict(mut k,res,"ColorSpace")
+  if cs.has(n) { return read_space(f,mut k,res,cs.raw(n),deep+1) }
+  return .Gray
+ }
+ let l = f.items(mut k,o2)
+ if l.is_empty() { return .Gray }
+ let kind = name_of(l[0])
+ if kind=="ICCBased" && l.len()>1 {
+  let d = dict_of(l[1].clone())
+  let n = f.count(mut k,d,"N")
+  if d.has("Alternate") { let a = read_space(f,mut k,res,d.raw("Alternate"),deep+1); if parts_of(a)==n && !(a is .Pattern(_)) && !(a is .Card{..}) { return a } }
+  return if n==4 { .Cmyk } else if n==3 { .Rgb } else { .Gray }
+ }
+ if kind=="Lab" && l.len()>1 {
+  let d = dict_of(l[1].clone())
+  let w = f.nums(mut k,d,"WhitePoint")
+  let r = f.nums(mut k,d,"Range")
+  if w.len()<3 { w=[0.9505,1.0,1.089] }
+  if r.len()<4 { r=[-100.0,100.0,-100.0,100.0] }
+  return .Lab{w:move w,r:move r}
+ }
+ if (kind=="CalRGB" || kind=="CalGray") && l.len()>1 {
+  let d = dict_of(l[1].clone())
+  let w = f.nums(mut k,d,"WhitePoint")
+  if w.len()<3 || w[0]<=0.0 || w[2]<=0.0 { w=[0.9505,1.0,1.089] }
+  if kind=="CalGray" { let e = f.num(mut k,d,"Gamma",1.0); return if std.f64.abs(e-2.2)<0.05 { Space.Gray } else { Space.Cal{n:1,g:[e],m:[]} } }
+  let e = f.nums(mut k,d,"Gamma")
+  let m = f.nums(mut k,d,"Matrix")
+  if e.len()<3 { e=[1.0,1.0,1.0] }
+  if m.len()<9 { m=[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0] }
+  // Every column is seen under our own white.
+  for i in 0u64..3 { m[i*3]=m[i*3]*0.9505/w[0]; m[i*3+1]=m[i*3+1]/std.f64.max(w[1],0.01); m[i*3+2]=m[i*3+2]*1.089/w[2] }
+  let far:f64 = 0.0
+  let own:[f64;9] = [0.4124,0.2126,0.0193,0.3576,0.7152,0.1192,0.1805,0.0722,0.9505]
+  for i in 0u64..9 { far=std.f64.max(far,std.f64.abs(m[i]-own[i])) }
+  if far<0.03 && std.f64.abs(e[0]-2.2)<0.1 && std.f64.abs(e[1]-2.2)<0.1 && std.f64.abs(e[2]-2.2)<0.1 { return .Rgb }
+  return .Cal{n:3,g:move e,m:move m}
+ }
+ if (kind=="Indexed" || kind=="I") && l.len()>3 {
+  let b = read_space(f,mut k,res,l[1],deep+1)
+  if b is .Pattern(_) || b is .Card{..} { return .Gray }
+  let raw = if l[3] is .Text(t) { t.clone() } else { f.data(mut k,l[3]) }
+  let n = parts_of(b)
+  let table:Vec<u32> = []
+  for i in 0..=std.f64.clamp(num_of(l[2]),0.0,255.0).to_u64() {
+   let c:Vec<f64> = []
+   for j in 0..n { let v = at(raw,i*n+j).to_f64()/255.0; c.push(if b is .Lab{r,..} { if j==0 { v*100.0 } else { r[(j-1)*2]+v*(r[(j-1)*2+1]-r[(j-1)*2]) } } else { v }) }
+   table.push(ink(b,c))
+  }
+  return .Card{base:Box.new(b),table:move table}
+ }
+ if (kind=="Separation" || kind=="DeviceN") && l.len()>3 {
+  let names = if l[1] is .List(x) { let v:Vec<str> = []; for y in x { v.push(name_of(y)) }; v } else { let v:Vec<str> = [name_of(l[1])]; v }
+  let none = !names.is_empty()
+  for x in names { if x!="None" { none=false } }
+  let alt = read_space(f,mut k,res,l[2],deep+1)
+  if alt is .Pattern(_) { return .Gray }
+  return .Ink{n:std.num.clamp(names.len(),1,64),alt:Box.new(alt),f:read_func(f,mut k,l[3],0),none:none}
+ }
+ if kind=="Pattern" { return .Pattern(Box.new(if l.len()>1 { read_space(f,mut k,res,l[1],deep+1) } else { Space.Gray })) }
+ if space_named(kind) is .Some(s) { return s.clone() }
+ .Gray
+}
+fn byte_of(v:f64) -> u32 { if !(v>0.0) { 0 } else if v>=1.0 { 255 } else { (v*255.0+0.5).to_u32() } }
+fn pack(r:u32,g:u32,b:u32) -> u32 { r|g<<8|b<<16|0xff000000 }
+fn curve(v:f64) -> f64 { if v<=0.0031308 { v*12.92 } else { 1.055*std.f64.pow(v,1.0/2.4)-0.055 } }
+// A colour as the four bytes of a pixel, opaque.
+fn xyz(x:f64,y:f64,z:f64) -> u32 { pack(byte_of(curve(3.2406*x-1.5372*y-0.4986*z)),byte_of(curve(0.0-0.9689*x+1.8758*y+0.0415*z)),byte_of(curve(0.0557*x-0.2040*y+1.0570*z))) }
+fn ink(s:Space,c:Vec<f64>) -> u32 {
+ match s {
+  .Gray => { let v = byte_of(g(c,0)); pack(v,v,v) },
+  .Rgb => pack(byte_of(g(c,0)),byte_of(g(c,1)),byte_of(g(c,2))),
+  .Cmyk => cmyk(g(c,0),g(c,1),g(c,2),g(c,3)),
+  .Cal{n,g:e,m} => {
+   if n==1 { let v = byte_of(curve(std.f64.clamp(g(c,0),0.0,1.0).pow(e[0]))); return pack(v,v,v) }
+   let a = std.f64.clamp(g(c,0),0.0,1.0).pow(e[0])
+   let b = std.f64.clamp(g(c,1),0.0,1.0).pow(e[1])
+   let d = std.f64.clamp(g(c,2),0.0,1.0).pow(e[2])
+   xyz(a*m[0]+b*m[3]+d*m[6],a*m[1]+b*m[4]+d*m[7],a*m[2]+b*m[5]+d*m[8])
+  },
+  .Lab{w,r} => {
+   let m = (g(c,0)+16.0)/116.0
+   let a = std.f64.clamp(g(c,1),r[0],std.f64.max(r[0],r[1]))
+   let b = std.f64.clamp(g(c,2),r[2],std.f64.max(r[2],r[3]))
+   let x = lab_part(m+a/500.0)*0.9505
+   let y = lab_part(m)
+   let z = lab_part(m-b/200.0)*1.089
+   let _ = w
+   xyz(x,y,z)
+  },
+  .Card{table,..} => { let i = std.f64.clamp(g(c,0)+0.5,0.0,255.0).to_u64(); if table.is_empty() { 0xff000000 } else { table[std.num.min(i,table.len()-1)] } },
+  .Ink{alt,f,..} => { let v = run_func(f,c); ink(alt.view(),v) },
+  .Pattern(_) => 0xff000000,
+ }
+}
+fn lab_part(t:f64) -> f64 { if t>=6.0/29.0 { t*t*t } else { (t-4.0/29.0)*108.0/841.0 } }
+// Printing inks. The corners of the ink cube as macOS shows them, and a straight mix in between is too crude, so the
+// table has five steps along each ink.
+fn cmyk(c:f64,m:f64,y:f64,k:f64) -> u32 {
+ let r:[f64;3] = [0.0,0.0,0.0]
+ let at0:[u64;4] = [0,0,0,0]
+ let fr:[f64;4] = [0.0,0.0,0.0,0.0]
+ let v:[f64;4] = [c,m,y,k]
+ for i in 0u64..4 { let t = (if v[i]>0.0 { std.f64.min(v[i],1.0) } else { 0.0 })*4.0; let b = std.f64.min(t.floor(),3.0); at0[i]=b.to_u64(); fr[i]=t-b }
+ for n in 0u64..16 {
+  let w:f64 = 1.0
+  let p:u64 = 0
+  for i in 0u64..4 { let up = n>>i&1; w*=if up==1 { fr[i] } else { 1.0-fr[i] }; p=p*5+at0[i]+up }
+  if w>0.0 { let q = INKS[p]; r[0]+=w*(q&255).to_f64(); r[1]+=w*(q>>8&255).to_f64(); r[2]+=w*(q>>16&255).to_f64() }
+ }
+ pack((r[0]+0.5).to_u32(),(r[1]+0.5).to_u32(),(r[2]+0.5).to_u32())
+}
+test "functions" {
+ let i:u64 = 1
+ let code:Vec<Step> = []
+ compile("{ 360 mul sin 2 div exch 360 mul sin 2 div add }",mut i,mut code,0)
+ let r = Run.new()
+ r.s=[0.25,0.0]
+ calc(code,mut r)
+ assert (g(r.s,0)-0.5).abs()<1e-9
+ let j:u64 = 1
+ let two:Vec<Step> = []
+ compile("{ dup 0.5 gt { pop 1 } { 2 mul } ifelse 3 add }",mut j,mut two,0)
+ for (x,want) in [(0.6f64,4.0f64),(0.2,3.4)] { let q = Run.new(); q.s=[x]; calc(two,mut q); assert (g(q.s,0)-want).abs()<1e-9; assert q.s.len()==1 }
+}
+const INKS:[u32;625] = [16711679,12566719,9079690,5855833,1644826,13237247,10338756,7374986,4741464,1317143,10090495,7847365,5605258,3626583,661268,6550271,5290692,3769482,2512216,5395,127487,2012866,1606536,1267033,4884,14010612,10853049,7827077,5064534,1315351,11388149,8951995,6516101,4146518,1052949,8831733,6854330,4876933,3097684,331537,6078198,4756411,3303812,2048594,3345,2538742,2134715,1861764,1262420,2833,11899880,9269683,6771329,4272979,919575,9670634,7696820,5591169,3486289,657428,7573483,5927090,4280448,2634321,1553,5476075,4287923,2969215,1716302,1297,2984939,2321843,1789311,1126735,785,10118114,7752364,5715325,3481167,589848,8216802,6441901,4601211,2760269,327703,6447329,5065389,3618171,1973834,21,4808929,3820204,2634874,1449545,19,2711009,2312620,1651833,794185,21,8262360,6492838,4522616,2621513,28,6756312,5245862,3738229,2097734,25,5447641,4265637,2887284,1442884,24,4137176,3217829,2101364,918595,24,2761688,2432933,1644404,592198,25,15589817,12234641,8814182,5656640,1512209,12705471,10005653,7175016,4673602,1118990,9755329,7645331,5470567,3624515,463111,6870978,5351316,3962728,2444352,3847,3462854,2729365,2061671,1395522,3591,13480373,10587280,7758950,4997442,1445649,11186361,8751760,6382951,4145474,855567,8695484,6719633,4809062,3096127,68361,6204347,4949905,3498343,2112575,2313,3517119,2720914,2121574,1326399,2058,11436722,9071244,6572900,4140607,1115667,9536435,7497871,5327460,3354174,459534,7570100,5924492,4213348,2501694,525,5603767,4351630,3033188,1846332,780,3441079,2647181,1918818,1190716,268,9722030,7620233,5517666,3283515,720917,8084144,6309514,4469090,2562618,196626,6445745,5130376,3551840,1907513,15,4938672,3884937,2699872,1383223,16,3234480,2508426,1782111,793655,16,8069546,6230916,4261980,2293812,458777,6758829,5248901,3542875,1770291,262167,5514923,4201347,2822747,1312049,22,4270507,3218564,2168154,656689,22,3025325,2367876,1512793,133169,22,15124593,11771226,8614207,5523754,1314309,12305785,9739360,7041090,4474922,987136,9617788,7575394,5533251,3557162,396800,7127167,5477987,4091204,2508330,3328,4308868,3314790,2583365,1656106,3072,13082232,10321763,7560005,4864813,1379080,10919552,8552039,6249289,4012590,788995,8493953,6650726,4872520,3029292,133121,6396548,4946792,3561544,2242348,2048,4102536,3111273,2447431,1455660,1792,11237503,8872294,6440266,4008236,1114633,9402499,7430249,5260362,3156012,590087,7436421,5857127,4277578,2500907,2,5731974,4349545,3162954,1779498,261,3831173,2907241,2179912,1124137,516,9524353,7487847,5319751,3086121,983055,7951748,6308456,4402760,2365224,393228,6444418,4997989,3485255,1775655,12,5002372,3818086,2633542,1382694,11,3560838,2638439,1846854,530470,9,8137857,6166883,4132162,2162725,786455,6695555,5119333,3412034,1703972,458773,5516673,4071265,2692162,1114403,131091,4337281,3219811,2037057,459555,18,3289216,2368612,1447232,1315,19,14660608,11439360,8349440,5456384,1313536,11973124,9473041,6907396,4407809,986368,9481752,7506202,5465101,3424007,199424,7252779,5670949,4022803,2572042,2560,4696890,3770161,2777626,1654287,2560,12750379,10056746,7361051,4666126,1247232,10587965,8352309,6050595,3682835,722688,8424772,6582326,4739620,2830613,132864,6327368,5009208,3624998,2175253,2048,4426571,3436091,2576423,1519893,2304,10972490,8738875,6241578,3678741,1179904,9137744,7166016,5127724,3023382,786944,7433809,5723712,4079148,2302745,66048,5664084,4412994,3227181,1647127,512,4025175,2970948,2178348,1122838,768,9457748,7355713,5187885,2822677,983046,7950423,6110534,4270639,2298391,720901,6377559,4865603,3418926,1709079,262147,5132889,3882821,2632239,1184789,4,3755865,2768196,1911342,332820,1,7940695,6036804,4001066,2228248,1048593,6761818,4988740,3149867,1703959,720911,5386072,4005954,2560810,1179669,262157,4338009,3088708,1905449,458773,12,3354968,2236996,1381673,21,10,14328576,11239424,8150528,5455104,1181440,11837696,9207296,6774016,4274688,920320,9346560,7306240,5331712,3291392,199168,7051776,5667584,4217600,2504448,2816,4823296,4225792,3037952,1849856,2816,12551168,9857024,7096832,4467968,1181184,10388224,8218624,5917440,3615744,853760,8224768,6514176,4737536,2697728,395264,6455040,5072128,3688704,1976576,2048,4620032,3564544,2639872,1387008,2304,10839808,8474368,5977856,3480576,1245696,9070336,7098368,4994816,2825472,984064,7300352,5721600,3880448,1973248,394496,5661440,4345088,3159808,1383168,66816,4285440,3165452,2242049,924928,1536,9325067,7223566,4989957,2624256,1245184,7883800,6044185,4072717,2100736,983296,6310432,4864025,3154959,1576448,524800,5131303,3815706,2434063,986624,66048,3820325,2701085,1778704,69376,1024,7875881,6169118,3936269,2293767,1114122,6630701,4923168,3018257,1835015,983043,5451824,3809055,2297359,1376517,589825,4272173,2891553,1707793,721665,262144,3158061,2039586,1118225,131842,0]

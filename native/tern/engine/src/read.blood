@@ -1,0 +1,308 @@
+namespace engine
+// What a page says, and what is stuck onto it: words in reading order with the place of every letter, marks, notes
+// and links. Words are counted in UTF-16 units, because that is how AppKit counts.
+struct Sign { u0:u32, u1:u32, line:u32, box:Area }
+struct Said { units:Vec<u16>, signs:Vec<Sign> }
+fn push_units(mut out:Vec<u16>,d:[u8]) {
+ let i:u64 = 0
+ while i<d.len() {
+  let c = d[i].to_u32()
+  let u:u32 = 0
+  if c<0x80 { u=c; i+=1 } else if c<0xe0 { u=(c&31)<<6|(at(d,i+1).to_u32()&63); i+=2 } else if c<0xf0 { u=(c&15)<<12|(at(d,i+1).to_u32()&63)<<6|(at(d,i+2).to_u32()&63); i+=3 } else { u=(c&7)<<18|(at(d,i+1).to_u32()&63)<<12|(at(d,i+2).to_u32()&63)<<6|(at(d,i+3).to_u32()&63); i+=4 }
+  // A letter without a meaning is not a line break and not the end of anything.
+  if u<32 { u=32 }
+  if u>=0x10000 { u-=0x10000; out.push((0xd800|u>>10&0x3ff).to_u16()); out.push((0xdc00|u&0x3ff).to_u16()) } else { out.push(u.to_u16()) }
+ }
+}
+fn leftward(c:u16) -> bool { (c>=0x590 && c<0x900) || (c>=0xfb1d && c<0xfe00) || (c>=0xfe70 && c<0xff00) }
+fn empty_unit(c:u16) -> bool { c==32 || c==10 || c==0xa0 || c==0x3000 }
+// A PDF only says where letters stand. Blanks and line ends are read off the gaps between them.
+@derive(Copy)
+struct Bead { l:u64, c:u16, box:Area }
+fn read_page(t:Tape) -> Said {
+ let beads:Vec<Bead> = []
+ let field = grown(t.box,4.0)
+ let last = NONE64
+ let was:Vec<u64> = []
+ let none:Vec<u16> = []
+ let from:u64 = 0
+ for i in 0..std.num.min(t.letters.len(),t.body) {
+  let l = t.letters[i]
+  if l.t1<=l.t0 { continue }
+  let w = t.text.view_of()[l.t0.to_u64()..l.t1.to_u64()]
+  let em = std.f32.max(std.f32.sqrt(l.ux*l.ux+l.uy*l.uy),0.01)
+  let r = NOWHERE
+  for (a,b) in [(0.0f32,l.fall),(0.0,l.rise),(1.0,l.fall),(1.0,l.rise)] { let x = l.x+l.ax*a+l.ux*b; let y = l.y+l.ay*a+l.uy*b; r=Area{x0:std.f32.min(r.x0,x),y0:std.f32.min(r.y0,y),x1:std.f32.max(r.x1,x),y1:std.f32.max(r.y1,y)} }
+  if !(r.x1>=field.x0 && r.x0<=field.x1 && r.y1>=field.y0 && r.y0<=field.y1) { continue }
+  // Bold that is faked by printing twice is still one word.
+  let again = false
+  let j = was.len()
+  let most:u64 = 0
+  while j>0 && most<96 { j-=1; most+=1; let p = t.letters[was[j]]; if std.f32.abs(p.x-l.x)<em*0.14 && std.f32.abs(p.y-l.y)<em*0.14 && same(t.text.view_of()[p.t0.to_u64()..p.t1.to_u64()],w) { again=true; break } }
+  if again { continue }
+  none.clear()
+  push_units(mut none,w)
+  let c = none[0]
+  if last!=NONE64 {
+   let p = t.letters[last]
+   let long = std.f32.sqrt(p.ax*p.ax+p.ay*p.ay)
+   let pm = std.f32.max(std.f32.sqrt(p.ux*p.ux+p.uy*p.uy),0.01)
+   let (rx,ry) = if long>0.001 { (p.ax/long,p.ay/long) } else { (p.uy/pm,0.0-p.ux/pm) }
+   let gx = l.x-p.x-p.ax
+   let gy = l.y-p.y-p.ay
+   let gap = gx*rx+gy*ry
+   let aside = std.f32.abs(gy*rx-gx*ry)
+   let size = std.f32.max(em,pm)
+   let before = beads[beads.len()-1].c
+   let turned = (l.ux*p.ux+l.uy*p.uy)<0.8*em*pm
+   // Arabic and Hebrew are laid down either way: in reading order to the left, or as they look to the right.
+   if leftward(c) || leftward(before) { let left = 0.0-((l.x+l.ax-p.x)*rx+(l.y+l.ay-p.y)*ry); if std.f32.abs(left)<std.f32.abs(gap) { gap=left } }
+   if turned || aside>size*0.55 || gap<0.0-size*0.7 { let _ = close_line(mut beads,from); beads.push(Bead{l:NONE64,c:10,box:r}); from=beads.len() }
+   else if gap>size*0.19 && !empty_unit(before) && !empty_unit(c) { beads.push(Bead{l:NONE64,c:32,box:r}) }
+  }
+  beads.push(Bead{l:i,c:c,box:r})
+  last=i
+  was.push(i)
+ }
+ let _ = close_line(mut beads,from)
+ let out = Said{units:[],signs:[]}
+ let line:u32 = 0
+ for x in beads {
+  if x.l==NONE64 {
+   // A line of nothing but blanks is no line.
+   if x.c==10 { while !out.units.is_empty() && empty_unit(out.units[out.units.len()-1]) && out.units[out.units.len()-1]!=10 { out.units.truncate(out.units.len()-1); while !out.signs.is_empty() && out.signs[out.signs.len()-1].u0.to_u64()>=out.units.len() { out.signs.truncate(out.signs.len()-1) } }; if out.units.is_empty() || out.units[out.units.len()-1]==10 { continue }; line+=1 }
+   out.units.push(x.c)
+   continue
+  }
+  let l = t.letters[x.l]
+  let u0 = out.units.len().to_u32()
+  push_units(mut out.units,t.text.view_of()[l.t0.to_u64()..l.t1.to_u64()])
+  out.signs.push(Sign{u0:u0,u1:out.units.len().to_u32(),line:line,box:x.box})
+ }
+ out
+}
+// Puts a line that was laid down as it looks into the order it is read in.
+fn close_line(mut b:Vec<Bead>,from:u64) -> bool {
+ let left:u64 = 0
+ let right:u64 = 0
+ let ahead:i64 = 0
+ let last = NONE64
+ for i in from..b.len() {
+  if b[i].l==NONE64 || empty_unit(b[i].c) { continue }
+  if leftward(b[i].c) { left+=1; if last!=NONE64 { ahead+=if b[i].box.x0>b[last].box.x0 { 1 } else { -1 } }; last=i } else { last=NONE64; if b[i].c>=65 { right+=1 } }
+ }
+ if left==0 || ahead<=0 { return false }
+ let all = left>right
+ if all { turn_round(mut b,from,b.len()) }
+ let i = from
+ while i<b.len() {
+  if leftward(b[i].c)==all || empty_unit(b[i].c) { i+=1; continue }
+  let e = i+1
+  let j = i+1
+  while j<b.len() && (leftward(b[j].c)!=all || empty_unit(b[j].c)) { j+=1; if !empty_unit(b[j-1].c) { e=j } }
+  turn_round(mut b,i,e)
+  i=e
+ }
+ true
+}
+fn turn_round(mut b:Vec<Bead>,from:u64,to:u64) {
+ let i = from
+ let j = to
+ while i+1<j { j-=1; let x = b[i]; b[i]=b[j]; b[j]=x; i+=1 }
+}
+// Text strings outside of pages: UTF-16 when they say so, otherwise nearly Latin-1.
+const DOC_HIGH:[u32;32] = [0x2022,0x2020,0x2021,0x2026,0x2014,0x2013,0x192,0x2044,0x2039,0x203a,0x2212,0x2030,0x201e,0x201c,0x201d,0x2018,0x2019,0x201a,0x2122,0xfb01,0xfb02,0x141,0x152,0x160,0x178,0x17d,0x131,0x142,0x153,0x161,0x17e,0x20ac]
+fn spoken(o:Obj) -> Vec<u8> {
+ let .Text(b) = o else { return [] }
+ let out = std.bytes.Bytes.new()
+ if at(b,0)==0xef && at(b,1)==0xbb && at(b,2)==0xbf { return b.view_of()[3..b.len()].to_vec() }
+ let big = at(b,0)==0xfe && at(b,1)==0xff
+ if big || at(b,0)==0xff && at(b,1)==0xfe {
+  let i:u64 = 2
+  while i+1<b.len() {
+   let u = (if big { be16(b,i) } else { at(b,i).to_u64()|at(b,i+1).to_u64()<<8 }).to_u32()
+   i+=2
+   if u>=0xd800 && u<0xdc00 && i+1<b.len() { let v = (if big { be16(b,i) } else { at(b,i).to_u64()|at(b,i+1).to_u64()<<8 }).to_u32(); i+=2; u=0x10000+((u&0x3ff)<<10)+(v&0x3ff) }
+   if u!=0 && !(u>=0xd800 && u<0xe000) { push_char(mut out,if u==13 { 10 } else { u }) }
+  }
+ } else { for c in b { let u = c.to_u32(); push_char(mut out,if u==13 { 10 } else if u>=0x80 && u<0xa0 { DOC_HIGH[(u-0x80).to_u64()] } else if u<32 && u!=10 && u!=9 { 32 } else { u }) } }
+ out.view_of().to_vec()
+}
+// Page numbers by the number of the page's object, for links.
+fn homes_of(s:Vec<Sheet>) -> Map<u32,u32> { let m:Map<u32,u32> = Map.new(); for i in 0..s.len() { if !m.contains(s[i].n) { m.insert(s[i].n,i.to_u32()) } }; m }
+fn tree_find(f:File,mut k:Keep,node:Dict,key:[u8],deep:u64,mut left:u64) -> Obj {
+ if deep>24 || left==0 { return .Null }
+ left-=1
+ if f.val(mut k,node,"Names") is .List(l) {
+  let i:u64 = 0
+  while i+1<l.len() { if f.real(mut k,l[i]) is .Text(b) { if same(b,key) { return f.real(mut k,l[i+1]) } }; i+=2 }
+ }
+ if f.val(mut k,node,"Kids") is .List(l) {
+  for x in l {
+   let d = dict_of(f.real(mut k,x))
+   let lim = f.list(mut k,d,"Limits")
+   if lim.len()>=2 { if lim[0] is .Text(a) { if lim[1] is .Text(b) { if below2(key,a) || below2(b,key) { continue } } } }
+   let r = tree_find(f,mut k,d,key,deep+1,mut left)
+   if !(r is .Null) { return r }
+  }
+ }
+ .Null
+}
+fn below2(a:[u8],b:[u8]) -> bool { for i in 0..std.num.min(a.len(),b.len()) { if a[i]!=b[i] { return a[i]<b[i] } }; a.len()<b.len() }
+// A place in the document: its page, and how high on it.
+fn place_of(f:File,mut k:Keep,homes:Map<u32,u32>,o0:Obj,deep:u64) -> (u32,f32) {
+ if deep>6 { return (NO,0.0) }
+ let o = f.real(mut k,o0)
+ match o {
+  .List(l) => {
+   if l.is_empty() { return (NO,0.0) }
+   let p = if l[0] is .Ref{n,..} { homes.get(n) ?? NO } else if l[0] is .Num(v) { if v>=0.0 && v<1.0e6 { v.to_u32() } else { NO } } else { NO }
+   let how = if l.len()>1 { name_of(l[1]) } else { "" }
+   let i:u64 = if how=="XYZ" { 3 } else if how=="FitH" || how=="FitBH" { 2 } else if how=="FitR" { 5 } else { 99 }
+   let y = if i<l.len() { if f.real(mut k,l[i]) is .Num(v) { v.to_f32() } else { 1.0e9f32 } } else { 1.0e9f32 }
+   (p,y)
+  }
+  .Dict(d) => { if d.has("D") { place_of(f,mut k,homes,d.raw("D"),deep+1) } else { (NO,0.0) } }
+  .Name(n) => { let root = f.dict(mut k,f.trailer,"Root"); let all = f.dict(mut k,root,"Dests"); place_of(f,mut k,homes,all.raw(n),deep+1) }
+  .Text(b) => {
+   let root = f.dict(mut k,f.trailer,"Root")
+   let names = f.dict(mut k,root,"Names")
+   let tree = f.dict(mut k,names,"Dests")
+   let left:u64 = 20_000
+   let r = tree_find(f,mut k,tree,b,0,mut left)
+   place_of(f,mut k,homes,r,deep+1)
+  }
+  _ => (NO,0.0),
+ }
+}
+const HIGHLIGHT:u32 = 1
+const UNDERLINE:u32 = 2
+const STRIKE:u32 = 3
+const NOTE:u32 = 4
+const LINK:u32 = 5
+// What the reader did to a page's marks since the file was opened.
+struct Change { op:u32, spot:u32, kind:u32, rgb:u32, boxes:Vec<Area>, words:Vec<u8> }
+const DROPPED:u32 = 1
+const REWORDED:u32 = 2
+const ADDED:u32 = 3
+fn le32(d:[u8],i:u64) -> u32 { word(d,i) }
+fn next32(d:[u8],mut i:u64) -> u32 { let v = word(d,i); i+=4; v }
+fn next_f32(d:[u8],mut i:u64) -> f32 { std.f32.from_bits(next32(d,mut i)) }
+fn next_bytes(d:[u8],mut i:u64) -> Vec<u8> { let n = next32(d,mut i).to_u64(); let v = cut(d,i,n).to_vec(); i+=(std.num.min(n,d.len())+3)/4*4; v }
+fn changes_of(d:[u8]) -> Vec<Change> {
+ let out:Vec<Change> = []
+ let i:u64 = 0
+ while i+4<=d.len() {
+  let c = Change{op:next32(d,mut i),spot:next32(d,mut i),kind:next32(d,mut i),rgb:next32(d,mut i),boxes:[],words:[]}
+  let n = std.num.min(next32(d,mut i).to_u64(),(d.len()+16)/16)
+  for _ in 0..n { let a = next_f32(d,mut i); let b = next_f32(d,mut i); let e = next_f32(d,mut i); let g2 = next_f32(d,mut i); c.boxes.push(Area{x0:a,y0:b,x1:e,y1:g2}) }
+  c.words=next_bytes(d,mut i)
+  out.push(move c)
+ }
+ out
+}
+fn num32(v:f32) -> Obj { Obj.Num((v.to_f64()*10000.0).round()/10000.0) }
+fn box_obj(a:Area) -> Obj { let l:Vec<Obj> = [num32(a.x0),num32(a.y0),num32(a.x1),num32(a.y1)]; Obj.List(move l) }
+fn hull_of(v:Vec<Area>) -> Area { let r = NOWHERE; for a in v { r=cover(r,a) }; r }
+fn text_obj(utf8:[u8]) -> Obj {
+ let u:Vec<u16> = []
+ let i:u64 = 0
+ // Line breaks are kept here, unlike on a page.
+ let from:u64 = 0
+ while i<=utf8.len() { if i==utf8.len() || utf8[i]==10 || utf8[i]==9 { push_units(mut u,utf8[from..i]); if i<utf8.len() { u.push(utf8[i].to_u16()) }; from=i+1 }; i+=1 }
+ let b:Vec<u8> = [0xfe,0xff]
+ for c in u { b.push((c>>8).to_u8()); b.push((c&255).to_u8()) }
+ Obj.Text(move b)
+}
+fn note_dict(c:Change) -> Dict {
+ let d = Dict.new()
+ d.put("Type",named("Annot"))
+ d.put("Subtype",named(if c.kind==HIGHLIGHT { "Highlight" } else if c.kind==UNDERLINE { "Underline" } else if c.kind==STRIKE { "StrikeOut" } else { "Text" }))
+ d.put("Rect",box_obj(hull_of(c.boxes)))
+ d.put("F",Obj.Num(4.0))
+ let col:Vec<Obj> = []
+ for s in [16u32,8,0] { col.push(Obj.Num((((c.rgb>>s)&255).to_f64()/255.0*10000.0).round()/10000.0)) }
+ d.put("C",Obj.List(move col))
+ if c.kind!=NOTE {
+  let q:Vec<Obj> = []
+  for a in c.boxes { for v in [a.x0,a.y1,a.x1,a.y1,a.x0,a.y0,a.x1,a.y0] { q.push(num32(v)) } }
+  d.put("QuadPoints",Obj.List(move q))
+ } else { d.put("Name",named("Note")) }
+ if !c.words.is_empty() { d.put("Contents",text_obj(c.words)) }
+ d
+}
+// The mark's drawing as a page would write it, so that every other reader shows the same thing.
+fn mark_looks(c:Change) -> Vec<u8> {
+ if c.kind==NOTE { return raw(NOTE_LOOK) }
+ let s = if c.kind==HIGHLIGHT { "/G gs " } else { "" }
+ for sh in [16u32,8,0] { s="$s${plain_num(((c.rgb>>sh)&255).to_f64()/255.0)} " }
+ s="${s}rg"
+ for a in c.boxes { let b = stripe(a,c.kind); s="$s ${plain_num(b.x0.to_f64())} ${plain_num(b.y0.to_f64())} ${plain_num((b.x1-b.x0).to_f64())} ${plain_num((b.y1-b.y0).to_f64())} re" }
+ raw("$s f")
+}
+fn stripe(a:Area,kind:u32) -> Area {
+ if kind==HIGHLIGHT { return a }
+ let h = a.y1-a.y0
+ let e:f32 = if kind==STRIKE { 0.45 } else { 0.08 }
+ Area{x0:a.x0,y0:a.y0+h*e,x1:a.x1,y1:a.y0+h*(e+0.06)}
+}
+fn plain_num(v:f64) -> str {
+ if !(v> -1.0e15 && v<1.0e15) { return "0" }
+ if v==v.round() { return "${v.to_i64()}" }
+ let a = std.f64.abs(v)
+ let whole = a.floor()
+ let part = ((a-whole)*1000000.0).round().to_u64()
+ if part==0 { return if v<0.0 { "-${whole.to_i64()}" } else { "${whole.to_i64()}" } }
+ if part>=1000000 { return if v<0.0 { "-${whole.to_i64()+1}" } else { "${whole.to_i64()+1}" } }
+ let s = ""
+ let q:u64 = 100000
+ while q>0 && part>0 { s="$s${part/q}"; part=part%q; q=q/10 }
+ if v<0.0 { "-${whole.to_i64()}.$s" } else { "${whole.to_i64()}.$s" }
+}
+// Tern's own note, on a field of twenty by twenty. Made from Artwork by hand: pale paper, black pen, one fold.
+const NOTE_LOOK:str = "1 0 0 -1 0 20 cm 1 J 1 j 1.3 w 0.9294 0.9216 0.9059 rg 10.9 16.75 m 6 16.75 l 4.17 16.75 3.25 15.83 3.25 14 c 3.25 6 l 3.25 4.17 4.17 3.25 6 3.25 c 14 3.25 l 15.83 3.25 16.75 4.17 16.75 6 c 16.75 10.9 l h f 0.0471 0.0431 0.0392 rg 0.0471 0.0431 0.0392 RG 10.9 16.75 m 6 16.75 l 4.17 16.75 3.25 15.83 3.25 14 c 3.25 6 l 3.25 4.17 4.17 3.25 6 3.25 c 14 3.25 l 15.83 3.25 16.75 4.17 16.75 6 c 16.75 10.9 l 6.9 7.25 m 13.1 7.25 l S 12 15.95 m 12 13.1 l 12 12.37 12.37 12 13.1 12 c 15.95 12 l h f"
+struct Mark { spot:u32, kind:u32, rgb:u32, flags:u32, box:Area, boxes:Vec<Area>, page:u32, y:f32, words:Vec<u8>, way:Vec<u8> }
+fn marks_of(f:File,mut k:Keep,homes:Map<u32,u32>,s:Sheet) -> Vec<Mark> {
+ let out:Vec<Mark> = []
+ let d = dict_of(load(f,mut k,s.n))
+ let .List(l) = f.val(mut k,d,"Annots") else { return out }
+ for i in 0..l.len() {
+  if i>20_000 { break }
+  let a = dict_of(f.real(mut k,l[i]))
+  let t = f.name(mut k,a,"Subtype")
+  let kind:u32 = if t=="Highlight" { HIGHLIGHT } else if t=="Underline" { UNDERLINE } else if t=="StrikeOut" { STRIKE } else if t=="Text" { NOTE } else if t=="Link" { LINK } else { 0 }
+  let flags = (f.count(mut k,a,"F")&0xffff).to_u32()
+  if kind==0 || flags&2!=0 || flags&32!=0 || (kind==NOTE && is_reply(a)) { continue }
+  let .Some(r) = box_of(f,mut k,a,"Rect") else { continue }
+  let m = Mark{spot:i.to_u32(),kind:kind,rgb:0,flags:flags,box:r,boxes:[],page:NO,y:0.0,words:spoken(f.val(mut k,a,"Contents")),way:[]}
+  let c = f.nums(mut k,a,"C")
+  if c.len()==3 { let q = ink(Space.Rgb,c); m.rgb=(q&255)<<16|(q&0xff00)|(q>>16&255) }
+  if kind==LINK {
+   m.words=[]
+   let act = f.dict(mut k,a,"A")
+   let what = f.name(mut k,act,"S")
+   if what=="URI" { m.way=text_bytes(f.val(mut k,act,"URI")) }
+   else { let (p,y) = place_of(f,mut k,homes,if what=="GoTo" { act.raw("D") } else { a.raw("Dest") },0); m.page=p; m.y=y }
+   if m.way.is_empty() && m.page==NO { continue }
+  }
+  let q = f.nums(mut k,a,"QuadPoints")
+  let j:u64 = 0
+  while j+7<q.len() && j<8000 { let b = NOWHERE; for z in 0u64..4 { let x = q[j+z*2].to_f32(); let y = q[j+z*2+1].to_f32(); b=cover(b,Area{x0:x,y0:y,x1:x,y1:y}) }; m.boxes.push(b); j+=8 }
+  out.push(move m)
+ }
+ out
+}
+fn is_reply(a:Dict) -> bool { a.has("IRT") || a.has("StateModel") }
+test "gaps become blanks and lines" {
+ let t = Tape.new()
+ t.box=Area{x0:0.0,y0:0.0,x1:600.0,y1:800.0}
+ for (c,x,y) in [("a",10.0f32,700.0f32),("b",15.0,700.0),("c",24.0,700.0),("d",10.0,688.0),("d",10.2,688.0),("e",15.0,688.0)] { let t0 = t.text.len().to_u32(); t.text.push_str(c); t.letters.push(Letter{x:x,y:y,ax:5.0,ay:0.0,ux:0.0,uy:10.0,rise:0.8,fall:-0.2,t0:t0,t1:t0+1}) }
+ let s = read_page(t)
+ let want:Vec<u16> = [97,98,32,99,10,100,101]
+ assert s.units==want
+ assert s.signs.len()==5 && s.signs[2].line==0 && s.signs[3].line==1
+}
+test "numbers are written so that a page can read them" {
+ for (v,s) in [(1.0f64,"1"),(-0.5,"-0.5"),(0.0471,"0.0471"),(12.000001,"12.000001"),(-3.25,"-3.25"),(0.9999999,"1")] { assert plain_num(v)==s }
+}
+fn raw(s:[u8]) -> Vec<u8> { s.to_vec() }

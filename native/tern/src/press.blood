@@ -1,0 +1,55 @@
+namespace tern
+// Printing. A sheet of the printer's paper shows one page, as large as fits, turned when it is wider than tall. The
+// engine draws it at 300 dots an inch, so what goes to the printer is a picture and not the letters themselves.
+priv const DOTS:f64 = 300.0
+priv fn print_job() -> u64 needs { Mac } {
+ let info = auto(msg(msg(Mac.cls(c"NSPrintInfo"),c"sharedPrintInfo"),c"copy"))
+ for s in [c"setLeftMargin:",c"setRightMargin:",c"setTopMargin:",c"setBottomMargin:"] { set_real(info,s,0.0) }
+ for s in [c"setHorizontalPagination:",c"setVerticalPagination:"] { set(info,s,2) }
+ let size = Mac.point(info,Mac.sel(c"paperSize"),0)
+ let v = auto(Mac.frame(alloc(c"TernPress"),Mac.sel(c"initWithFrame:"),box(0.0,0.0,size.x,size.y),0,0,0))
+ let op = msg(Mac.cls(c"NSPrintOperation"),c"printOperationWithView:printInfo:",v,info)
+ set(op,c"setJobTitle:",msg(win(),c"title"))
+ op
+}
+priv fn print_pages() needs { Mac } { set(print_job(),c"runOperationModalForWindow:delegate:didRunSelector:contextInfo:",win()) }
+// Where a page of this size lies on the paper, and whether it is turned a quarter to the left.
+priv fn press_seat(w:f64,h:f64,paper:Point) -> (Box,bool) {
+ let turned = (w>h)!=(paper.x>paper.y) && w!=h
+ let (a,b) = if turned { (h,w) } else { (w,h) }
+ // Printers cannot reach the very edge, so a page of the paper's own size is left as it is and nothing is enlarged.
+ let k = low(low(paper.x/a,paper.y/b),1.0)
+ (box((paper.x-a*k)/2.0,(paper.y-b*k)/2.0,a*k,b*k),turned)
+}
+priv fn press_draw(v:u64,_r:Box) needs { Mac } {
+ let n = msg(msg(Mac.cls(c"NSPrintOperation"),c"currentOperation"),c"currentPage")
+ let c = msg(msg(Mac.cls(c"NSGraphicsContext"),c"currentContext"),c"CGContext")
+ if n==0 || n>pages() || c==0 { return }
+ let p = page_at(n-1)
+ let s = page_size(p)
+ let size = bounds_of(v)
+ let (seat_box,turned) = press_seat(s.x,s.y,Point{x:size.w,y:size.h})
+ let (a,b) = if turned { (seat_box.h,seat_box.w) } else { (seat_box.w,seat_box.h) }
+ // Large paper gets fewer dots, so that a poster still fits in the memory both sides share.
+ let k = low(DOTS/72.0,std.f64.sqrt(ROOM.to_f64()/4.4/(a*b)))
+ let w = high((a*k).round(),1.0).to_u64()
+ let h = high((b*k).round(),1.0).to_u64()
+ let i = engine_picture(engine(),draw_request(source_of(p),turn_of(p),w,h,0,0,w,h,bytes_of(pinned(p,c"changes"))),w,h)
+ if i==0 { return }
+ // The view counts from the top, pictures from the bottom.
+ Mac.pen_save(c)
+ Mac.pen_move(c,seat_box.x,seat_box.y+seat_box.h)
+ Mac.pen_scale(c,1.0,-1.0)
+ if turned { Mac.pen_move(c,seat_box.w,0.0); Mac.pen_turn(c,1.5707963267948966) }
+ Mac.pen_image(c,box(0.0,0.0,a,b),i)
+ Mac.pen_restore(c)
+}
+test "a page fits the printer's paper and is never enlarged" {
+ let a4 = Point{x:595.0,y:842.0}
+ let (small,s) = press_seat(300.0,400.0,a4)
+ assert !s && small.w==300.0 && small.x==147.5 && small.y==221.0
+ let (wide,w) = press_seat(842.0,595.0,a4)
+ assert w && wide.w==595.0 && wide.h==842.0 && wide.x==0.0
+ let (big,b) = press_seat(1190.0,1684.0,a4)
+ assert !b && big.w==595.0 && big.h==842.0
+}

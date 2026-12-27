@@ -1,0 +1,83 @@
+namespace engine
+// The pages in reading order, with what they inherit from the nodes above them.
+@derive(Copy)
+struct Sheet { n:u32, crop:Area, turn:u32, home:u32, over:u32, media:Area }
+const LETTER:Area = Area{x0:0.0,y0:0.0,x1:612.0,y1:792.0}
+fn box_of(f:File,mut k:Keep,d:Dict,key:str) -> Option<Area> {
+ let v = f.nums(mut k,d,key)
+ if v.len()<4 { return .None }
+ for x in v { if !(std.f64.abs(x)<1.0e7) { return .None } }
+ let a = Area{x0:std.f64.min(v[0],v[2]).to_f32(),y0:std.f64.min(v[1],v[3]).to_f32(),x1:std.f64.max(v[0],v[2]).to_f32(),y1:std.f64.max(v[1],v[3]).to_f32()}
+ if a.x1-a.x0<0.01 || a.y1-a.y0<0.01 { .None } else { .Some(a) }
+}
+struct Above { media:Area, crop:Area, cropped:bool, turn:i64, home:u32, over:u32 }
+fn sheets_of(f:File,mut k:Keep) -> Vec<Sheet> {
+ let out:Vec<Sheet> = []
+ let root = f.dict(mut k,f.trailer,"Root")
+ let seen:Set<u32> = Set.new()
+ let top = Above{media:LETTER,crop:LETTER,cropped:false,turn:0,home:0,over:0}
+ climb(f,mut k,ref_of(root.raw("Pages")),top,0,mut seen,mut out)
+ if out.is_empty() {
+  // A tree without leaves: take every page there is.
+  for n in 1..f.spots.len() { if f.spots[n].kind==0 || f.spots[n].kind==9 { continue }; if load(f,mut k,n.to_u32()) is .Dict(d) { if is_name(d.raw("Type"),"Page") { leaf(f,mut k,n.to_u32(),d,top,mut out) } } }
+ }
+ out
+}
+fn leaf(f:File,mut k:Keep,n:u32,d:Dict,a:Above,mut out:Vec<Sheet>) {
+ let b = below(f,mut k,n,d,a)
+ let c = if b.cropped { meet(b.crop,b.media) } else { b.media }
+ if c.x1-c.x0<0.01 || c.y1-c.y0<0.01 { c=b.media }
+ let t = b.turn%360
+ out.push(Sheet{n:n,crop:c,turn:((if t<0 { t+360 } else { t })/90*90).to_u32(),home:b.home,over:b.over,media:b.media})
+}
+// What the page draws with. Names it lacks may stand in a node above it.
+fn stock_of(f:File,mut k:Keep,s:Sheet) -> Dict {
+ let near = dict_of(load(f,mut k,s.home))
+ let d = f.dict(mut k,near,"Resources")
+ if s.over==0 { return d }
+ let far = dict_of(load(f,mut k,s.over))
+ let up = f.dict(mut k,far,"Resources")
+ for i in 1..up.keys.len() {
+  let key = up.keys[i]
+  if !d.has(key) { d.put(key,up.vals[i].clone()); continue }
+  let .Dict(more) = f.real(mut k,up.vals[i]) else { continue }
+  let .Dict(own) = f.val(mut k,d,key) else { continue }
+  let grew = false
+  for j in 1..more.keys.len() { if !own.has(more.keys[j]) { own.put(more.keys[j],more.vals[j].clone()); grew=true } }
+  if grew { d.put(key,Obj.Dict(move own)) }
+ }
+ d
+}
+fn below(f:File,mut k:Keep,n:u32,d:Dict,a:Above) -> Above {
+ let b = Above{home:a.home,..a}
+ if box_of(f,mut k,d,"MediaBox") is .Some(x) { b.media=x }
+ if box_of(f,mut k,d,"CropBox") is .Some(x) { b.crop=x; b.cropped=true }
+ if d.has("Rotate") { b.turn=f.int(mut k,d,"Rotate",0) }
+ if d.has("Resources") { b.over=b.home; b.home=n }
+ b
+}
+fn climb(f:File,mut k:Keep,n:u32,a:Above,deep:u64,mut seen:Set<u32>,mut out:Vec<Sheet>) {
+ if n==0 || deep>64 || out.len()>200_000 || !seen.insert(n) { return }
+ let .Dict(d) = load(f,mut k,n) else { return }
+ if d.has("Kids") && !is_name(d.raw("Type"),"Page") {
+  let b = below(f,mut k,n,d,a)
+  if f.val(mut k,d,"Kids") is .List(l) { for x in l { climb(f,mut k,ref_of(x),b,deep+1,mut seen,mut out) } }
+ } else { leaf(f,mut k,n,d,a,mut out) }
+}
+fn size_of(s:Sheet) -> (f64,f64) {
+ let w = (s.crop.x1-s.crop.x0).to_f64()
+ let h = (s.crop.y1-s.crop.y0).to_f64()
+ if s.turn==90 || s.turn==270 { (h,w) } else { (w,h) }
+}
+// From the page's own space to a picture with its first row on top.
+fn onto(s:Sheet,scale:f64) -> Mat {
+ let x0 = s.crop.x0.to_f64()
+ let y0 = s.crop.y0.to_f64()
+ let x1 = s.crop.x1.to_f64()
+ let y1 = s.crop.y1.to_f64()
+ let k = scale
+ if s.turn==90 { mat(0.0,k,k,0.0,0.0-y0*k,0.0-x0*k) }
+ else if s.turn==180 { mat(0.0-k,0.0,0.0,k,x1*k,0.0-y0*k) }
+ else if s.turn==270 { mat(0.0,0.0-k,0.0-k,0.0,y1*k,x1*k) }
+ else { mat(k,0.0,0.0,0.0-k,0.0-x0*k,y1*k) }
+}

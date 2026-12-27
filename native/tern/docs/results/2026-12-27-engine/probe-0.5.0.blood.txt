@@ -1,0 +1,207 @@
+namespace tern
+
+priv fn tellms(name:std.ffi.CStr,ms:f64) needs { Mac } {
+ let n = Mac.real(Mac.cls(c"NSNumber"),Mac.sel(c"numberWithDouble:"),ms)
+ Mac.print(join(ns(name),msg(n,c"stringValue")))
+}
+priv fn slice(seconds:f64) needs { Mac } {
+ let until = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),seconds)
+ let _ = msg(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runMode:beforeDate:",ns(c"kCFRunLoopDefaultMode"),until)
+}
+priv fn spin(seconds:f64) needs { Mac } {
+ let until = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),seconds)
+ set(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runUntilDate:",until)
+}
+priv fn special(args:u64) needs { Mac } {
+ let n = msg(args,c"count")
+ if n<3 { return }
+ let how = msg(args,c"objectAtIndex:",n-2)
+ let path = msg(args,c"objectAtIndex:",n-1)
+ if msg(how,c"isEqualToString:",ns(c"--probe"))!=0 { probe(path); Mac.stop(0) }
+ if msg(how,c"isEqualToString:",ns(c"--sharp"))!=0 { sharp(path); Mac.stop(0) }
+ if msg(how,c"isEqualToString:",ns(c"--feel"))!=0 { feel(path); Mac.stop(0) }
+ if msg(how,c"isEqualToString:",ns(c"--hold"))!=0 { let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path)) }
+}
+
+priv fn all_pictured() -> bool needs { Mac } {
+ let rows = msg(get(c"list"),c"subviews")
+ let clip = Mac.rect(msg(get(c"railScroll"),c"contentView"),Mac.sel(c"bounds"),0)
+ for i in 0..count(rows) {
+  let v = item(rows,i)
+  if yes(v,c"isHidden") { continue }
+  let r = frame_of(v)
+  if r.y+r.h<clip.y || r.y>clip.y+clip.h { continue }
+  if msg(pinned(v,c"pic"),c"contents")==0 { return false }
+ }
+ true
+}
+priv fn probe(path:u64) needs { Mac } {
+ let t0 = Mac.now()
+ let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
+ set(win(),c"displayIfNeeded")
+ tellms(c"open_ms=",(Mac.now()-t0)*1000.0)
+ spin(0.6)
+ let clip = msg(get(c"railScroll"),c"contentView")
+ let h = bounds_of(get(c"list")).h
+ let vis = Mac.rect(clip,Mac.sel(c"bounds"),0)
+ let worst:f64 = 0.0
+ let total:f64 = 0.0
+ let steps:f64 = 0.0
+ let from = Mac.now()
+ for i in 1..41 {
+  let y = i.to_f64()*173.0
+  if y>h-vis.h { break }
+  let t = Mac.now()
+  let _ = Mac.pair(clip,Mac.sel(c"scrollToPoint:"),0.0,y,0)
+  let d = (Mac.now()-t)*1000.0
+  total=total+d
+  steps=steps+1.0
+  if d>worst { worst=d }
+ }
+ tellms(c"rail_steps=",steps)
+ tellms(c"rail_total_ms=",total)
+ tellms(c"rail_worst_ms=",worst)
+ while !all_pictured() && Mac.now()-from<20.0 { slice(0.001) }
+ tellms(c"rail_ready_ms=",(Mac.now()-from)*1000.0)
+ spin(0.3)
+ let t2 = Mac.now()
+ find_open(ns(c"zqxj not present"))
+ let block = (Mac.now()-t2)*1000.0
+ while !(all_read() && same(msg(get(c"tally"),c"stringValue"),c"No matches")) && Mac.now()-t2<30.0 {
+  let t = Mac.now()
+  slice(0.001)
+  block=high(block,(Mac.now()-t)*1000.0)
+ }
+ tellms(c"first_search_block_ms=",block)
+ tellms(c"first_search_done_ms=",(Mac.now()-t2)*1000.0)
+ spin(0.2)
+ set(get(c"query"),c"setStringValue:",ns(c"concrete"))
+ let t3 = Mac.now()
+ asked()
+ tellms(c"search_all_block_ms=",(Mac.now()-t3)*1000.0)
+ tellms(c"search_all_hits=",hits_count().to_f64())
+}
+
+// What the reader feels: the time a scroll step holds the main thread, and how soon a match is on screen.
+priv fn steps(name:std.ffi.CStr) needs { Mac } {
+ let worst:f64 = 0.0
+ let total:f64 = 0.0
+ for i in 0..300 {
+  let t = Mac.now()
+  scroll_to(200.0+i.to_f64()*11.0)
+  let d = (Mac.now()-t)*1000.0
+  total=total+d
+  worst=high(worst,d)
+  if i%30==0 { slice(0.002) }
+ }
+ tellms(name,total/300.0)
+}
+priv fn feel(path:u64) needs { Mac } {
+ let t0 = Mac.now()
+ let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
+ set(win(),c"displayIfNeeded")
+ tellms(c"open_ms=",(Mac.now()-t0)*1000.0)
+ spin(0.5)
+ let t2 = Mac.now()
+ find_open(ns(c"concrete"))
+ while get(c"hit")==0 && Mac.now()-t2<30.0 { slice(0.001) }
+ tellms(c"first_match_ms=",(Mac.now()-t2)*1000.0)
+ tellms(c"first_match_page=",(peek_hit(count_of(get(c"hit")),0)+1).to_f64())
+ while !(all_read() && !yes(msg(get(c"tally"),c"stringValue"),c"hasSuffix:",ns(c"+"))) && Mac.now()-t2<30.0 { slice(0.001) }
+ tellms(c"all_matches_ms=",(Mac.now()-t2)*1000.0)
+ find_close(false)
+ spin(0.2)
+ steps(c"scroll_step_ms=")
+ let t4 = Mac.now()
+ zoom_to(3.2)
+ tellms(c"zoom_ms=",(Mac.now()-t4)*1000.0)
+ move_to((bounds_of(sheets()).w-bounds_of(clip()).w)*0.42,depth())
+ spin(0.2)
+ steps(c"zoomed_scroll_step_ms=")
+}
+// How long until the page is really there. `share(true)` is the part of the visible paper that shows sharp pixels,
+// `share(false)` the part that shows any.
+priv fn until_sharp(name:std.ffi.CStr,t0:f64) needs { Mac } {
+ while share(true)<0.999 && Mac.now()-t0<20.0 { slice(0.0005) }
+ tellms(name,(Mac.now()-t0)*1000.0)
+}
+priv fn sharp(path:u64) needs { Mac } {
+ spin(0.4)
+ let _ = Mac.pair(win(),Mac.sel(c"setContentSize:"),1180.0,820.0,0)
+ spin(0.1)
+ let t0 = Mac.now()
+ let _ = show(msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
+ tellms(c"open_call_ms=",(Mac.now()-t0)*1000.0)
+ until_sharp(c"open_sharp_ms=",t0)
+ tellms(c"open_scale=",scale_now())
+ tellms(c"open_wide=",bounds_of(clip()).w)
+ tellms(c"open_high=",bounds_of(clip()).h)
+ spin(0.8)
+ let mid = pages()/2
+ let t1 = Mac.now()
+ go(mid)
+ tellms(c"jump_call_ms=",(Mac.now()-t1)*1000.0)
+ until_sharp(c"jump_sharp_ms=",t1)
+ spin(0.8)
+ let t2 = Mac.now()
+ go(mid+1)
+ until_sharp(c"next_page_sharp_ms=",t2)
+ spin(0.8)
+ let t3 = Mac.now()
+ zoom_to(3.2)
+ tellms(c"zoom_call_ms=",(Mac.now()-t3)*1000.0)
+ until_sharp(c"zoom_sharp_ms=",t3)
+ spin(0.5)
+ zoom_to(1.5)
+ spin(0.8)
+ // Half a second of a fast flick, 60 points a frame at 120 frames a second, twice.
+ let from = depth()
+ let blank:f64 = 0.0
+ let soft:f64 = 0.0
+ let late:f64 = 0.0
+ let worst:f64 = 0.0
+ let frames:u64 = 120
+ for i in 0..frames {
+  let f0 = Mac.now()
+  scroll_to(from+(i+1).to_f64()*60.0)
+  let d = (Mac.now()-f0)*1000.0
+  while Mac.now()-f0<0.0083 { let s0 = Mac.now(); let _ = msg(msg(Mac.cls(c"NSRunLoop"),c"currentRunLoop"),c"runMode:beforeDate:",ns(c"kCFRunLoopDefaultMode"),Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),0.0005)); d=high(d,(Mac.now()-s0)*1000.0) }
+  if Mac.now()-f0>0.0125 { late+=1.0 }
+  worst=high(worst,d)
+  blank+=1.0-share(false)
+  soft+=1.0-share(true)
+ }
+ tellms(c"flick_white_percent=",blank/frames.to_f64()*100.0)
+ tellms(c"flick_unsharp_percent=",soft/frames.to_f64()*100.0)
+ tellms(c"flick_late_frames=",late)
+ tellms(c"flick_longest_block_ms=",worst)
+ until_sharp(c"flick_settled_ms=",Mac.now())
+}
+priv fn share(crisp:bool) -> f64 needs { Mac } {
+ if doc()==0 { return 0.0 }
+ let b = bounds_of(clip())
+ let all:f64 = 0.0
+ let good:f64 = 0.0
+ let s = pages_seen(b.y,b.y+b.h)
+ for i in s.at..s.at+s.len {
+  let r = seat_on(i)
+  let x0 = high(r.x,b.x)
+  let y0 = high(r.y,b.y)
+  let x1 = low(r.x+r.w,b.x+b.w)
+  let y1 = low(r.y+r.h,b.y+b.h)
+  if x1-x0<0.5 || y1-y0<0.5 { continue }
+  let part = (x1-x0)*(y1-y0)
+  all+=part
+  let l = pinned(page_at(i),c"leaf")
+  if l==0 { continue }
+  let c = msg(pinned(l,c"pic"),c"contents")
+  if !crisp { if c!=0 { good+=part }; continue }
+  if c!=0 && msg(c,c"width").to_f64()>=r.w*density()*0.97 { good+=part; continue }
+  let n = pinned(l,c"near")
+  let k = msg(n,c"contents")
+  if k==0 || yes(n,c"isHidden") { continue }
+  let f = Mac.rect(n,Mac.sel(c"frame"),0)
+  if msg(k,c"width").to_f64()>=f.w*density()*0.97 { let w = low(x1-r.x,f.x+f.w)-high(x0-r.x,f.x); let h = low(y1-r.y,f.y+f.h)-high(y0-r.y,f.y); if w>0.0 && h>0.0 { good+=w*h } }
+ }
+ if all==0.0 { 0.0 } else { good/all }
+}

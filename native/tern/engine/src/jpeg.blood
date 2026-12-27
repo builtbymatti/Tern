@@ -1,0 +1,251 @@
+namespace engine
+// JPEG pictures the package cannot give us whole: four colours for print, and damaged ones, which are drawn as far as
+// they go. Everything else takes the faster road.
+struct JComp { id:u8, h:u64, v:u64, tq:u64, bw:u64, bh:u64, co:Vec<i16>, dc:i32, td:u64, ta:u64 }
+struct JHuff { fast:Vec<u16>, max:[i32;18], off:[i32;17], syms:Vec<u8> }
+struct JBits { p:u64, hold:u32, n:u32, over:bool }
+const ZIGZAG:[u8;80] = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63]
+fn no_huff() -> JHuff { JHuff{fast:[],max:[-1;18],off:[0;17],syms:[]} }
+fn read_huff(d:[u8],p:u64,mut used:u64) -> JHuff {
+ let h = no_huff()
+ h.fast=Vec.filled<u16>(512,0)
+ let code:i32 = 0
+ let k:i32 = 0
+ for i in 1u64..17 {
+  let n = at(d,p+i-1).to_i32()
+  h.off[i]=k-code
+  for j in 0..n { let s = at(d,p+16+(k+j).to_u64()); h.syms.push(s); if i<=9 { let c = ((code+j)<<(9-i).to_i32()).to_u64(); for z in c..std.num.min(c+(1u64<<(9-i)),512) { h.fast[z]=(i.to_u16()<<8)|s.to_u16() } } }
+  code+=n
+  k+=n
+  h.max[i]=if n>0 { code-1 } else { -1 }
+  code=code<<1
+ }
+ h.max[17]=0x7fffffff
+ used=16+k.to_u64()
+ h
+}
+fn JBits.fill(mut b:JBits,d:[u8]) {
+ while b.n<=24 {
+  let c:u32 = 0
+  if b.p<d.len() {
+   c=d[b.p].to_u32()
+   if c==255 { let e = at(d,b.p+1); if e==0 { b.p+=2 } else { b.over=true; c=0 } } else { b.p+=1 }
+  } else { b.over=true }
+  b.hold|=c<<(24-b.n)
+  b.n+=8
+ }
+}
+@inline fn JBits.take(mut b:JBits,d:[u8],k:u32) -> i32 { if k==0 { return 0 }; if b.n<k { b.fill(d) }; let v = b.hold>>(32-k); b.hold=b.hold<<k; b.n-=k; v.to_i32() }
+@inline fn grow_bits(v:i32,k:u32) -> i32 { if k==0 { 0 } else if v<(1i32<<(k-1).to_i32()) { v-(1i32<<k.to_i32())+1 } else { v } }
+fn JBits.sym(mut b:JBits,d:[u8],h:JHuff) -> u32 {
+ if h.fast.is_empty() { b.over=true; return 0 }
+ if b.n<16 { b.fill(d) }
+ let f = h.fast[(b.hold>>23).to_u64()]
+ if f!=0 { let n = (f>>8).to_u32(); b.hold=b.hold<<n; b.n-=n; return (f&255).to_u32() }
+ for i in 10u64..17 { let c = (b.hold>>(32-i).to_u32()).to_i32(); if c<=h.max[i] { b.hold=b.hold<<i.to_u32(); b.n-=i.to_u32(); let k = c+h.off[i]; return if k>=0 && k.to_u64()<h.syms.len() { h.syms[k.to_u64()].to_u32() } else { 0 } } }
+ b.over=true
+ 0
+}
+struct JScan { ss:u64, se:u64, ah:u32, al:u32, run:u32, slow:bool }
+fn block(d:[u8],mut b:JBits,mut c:JComp,o:u64,dc:Vec<JHuff>,ac:Vec<JHuff>,q:[u16;256],mut s:JScan) {
+ let _ = q
+ if !s.slow {
+  let t = b.sym(d,dc[c.td])
+  if t>15 { b.over=true; return }
+  c.dc+=grow_bits(b.take(d,t),t)
+  c.co[o]=std.num.clamp(c.dc,-32768,32767).to_i16()
+  let k:u64 = 1
+  while k<64 { let rs = b.sym(d,ac[c.ta]); let r = (rs>>4).to_u64(); let z = rs&15; if z==0 { if r<15 { break }; k+=16; continue }; k+=r; if k>63 { break }; c.co[o+ZIGZAG[k].to_u64()]=grow_bits(b.take(d,z),z).to_i16(); k+=1 }
+  return
+ }
+ if s.ss==0 {
+  if s.ah==0 { let t = b.sym(d,dc[c.td]); if t>15 { b.over=true; return }; c.dc+=grow_bits(b.take(d,t),t); c.co[o]=std.num.clamp(c.dc<<s.al.to_i32(),-32768,32767).to_i16() }
+  else if b.take(d,1)!=0 { c.co[o]=(c.co[o].to_i32()|1i32<<s.al.to_i32()).to_i16() }
+  return
+ }
+ if s.ah==0 {
+  if s.run>0 { s.run-=1; return }
+  let k = s.ss
+  while k<=s.se {
+   let rs = b.sym(d,ac[c.ta])
+   let r = rs>>4
+   let z = rs&15
+   if z==0 { if r<15 { s.run=(1u32<<r)-1; if r>0 { s.run+=b.take(d,r).to_u32() }; break }; k+=16; continue }
+   k+=r.to_u64()
+   if k>63 { break }
+   c.co[o+ZIGZAG[k].to_u64()]=std.num.clamp(grow_bits(b.take(d,z),z)<<s.al.to_i32(),-32768,32767).to_i16()
+   k+=1
+  }
+  return
+ }
+ let p1 = 1i32<<s.al.to_i32()
+ let k = s.ss
+ if s.run==0 {
+  while k<=s.se {
+   let rs = b.sym(d,ac[c.ta])
+   let r = (rs>>4).to_i32()
+   let z = rs&15
+   let v:i32 = 0
+   if z==0 { if r<15 { s.run=1u32<<r.to_u32(); if r>0 { s.run+=b.take(d,r.to_u32()).to_u32() }; break } } else { v=if b.take(d,1)!=0 { p1 } else { 0-p1 } }
+   while k<=s.se {
+    let i = o+ZIGZAG[k].to_u64()
+    if c.co[i]!=0 { if b.take(d,1)!=0 { let x = c.co[i].to_i32(); if x.abs()&p1==0 { c.co[i]=std.num.clamp(if x>0 { x+p1 } else { x-p1 },-32768,32767).to_i16() } } }
+    else { if r==0 { if v!=0 { c.co[i]=v.to_i16() }; k+=1; break }; r-=1 }
+    k+=1
+   }
+   if b.over { return }
+  }
+ }
+ if s.run>0 {
+  while k<=s.se { let i = o+ZIGZAG[k].to_u64(); if c.co[i]!=0 { if b.take(d,1)!=0 { let x = c.co[i].to_i32(); if x.abs()&p1==0 { c.co[i]=std.num.clamp(if x>0 { x+p1 } else { x-p1 },-32768,32767).to_i16() } } }; k+=1 }
+  s.run-=1
+ }
+}
+fn turn8(mut t:[f32;64],o:u64,s:u64) {
+ let a = t[o]
+ let b = t[o+s]
+ let c = t[o+2*s]
+ let d = t[o+3*s]
+ let e = t[o+4*s]
+ let f = t[o+5*s]
+ let g2 = t[o+6*s]
+ let h = t[o+7*s]
+ let p0 = (a+e)*0.35355339
+ let p1 = (a-e)*0.35355339
+ let p2 = c*0.46193977+g2*0.19134172
+ let p3 = c*0.19134172-g2*0.46193977
+ let q0 = p0+p2
+ let q3 = p0-p2
+ let q1 = p1+p3
+ let q2 = p1-p3
+ let r0 = b*0.49039264+d*0.41573481+f*0.27778512+h*0.09754516
+ let r1 = b*0.41573481-d*0.09754516-f*0.49039264-h*0.27778512
+ let r2 = b*0.27778512-d*0.49039264+f*0.09754516+h*0.41573481
+ let r3 = b*0.09754516-d*0.27778512+f*0.41573481-h*0.49039264
+ t[o]=q0+r0
+ t[o+7*s]=q0-r0
+ t[o+s]=q1+r1
+ t[o+6*s]=q1-r1
+ t[o+2*s]=q2+r2
+ t[o+5*s]=q2-r2
+ t[o+3*s]=q3+r3
+ t[o+4*s]=q3-r3
+}
+// Width, height, colours, and the bytes one after another. Print colours come out as the file holds them.
+fn unjpeg(d:[u8]) -> (u64,u64,u64,Vec<u8>) {
+ let none2:Vec<u8> = []
+ let q:[u16;256] = [0;256]
+ let dc:Vec<JHuff> = [no_huff(),no_huff(),no_huff(),no_huff()]
+ let ac:Vec<JHuff> = [no_huff(),no_huff(),no_huff(),no_huff()]
+ let cs:Vec<JComp> = []
+ let w:u64 = 0
+ let h:u64 = 0
+ let mh:u64 = 1
+ let mv:u64 = 1
+ let slow = false
+ let gap:u64 = 0
+ let adobe:i64 = -1
+ let i:u64 = 2
+ let seen = false
+ while i+4<=d.len() {
+  if d[i]!=255 { i+=1; continue }
+  let m = d[i+1]
+  if m==255 || m==0 { i+=1; continue }
+  if m==0xd8 || m==1 || (m>=0xd0 && m<=0xd7) { i+=2; continue }
+  if m==0xd9 { break }
+  let len = be16(d,i+2)
+  let p = i+4
+  let end = std.num.min(i+2+len,d.len())
+  if m==0xdb { while p+65<=end { let t = at(d,p); p+=1; let id = (t&3).to_u64(); for z in 0u64..64 { let v = if t>>4!=0 { p+=2; be16(d,p-2) } else { p+=1; at(d,p-1).to_u64() }; q[id*64+ZIGZAG[z].to_u64()]=v.to_u16() } } }
+  else if m==0xc4 { while p+17<=end { let t = at(d,p); p+=1; let u:u64 = 0; let x = read_huff(d,p,mut u); if t>>4==0 { dc[(t&3).to_u64()]=move x } else { ac[(t&3).to_u64()]=move x }; p+=u } }
+  else if m==0xdd { gap=be16(d,p) }
+  else if m==0xee && has(d,p,"Adobe") { adobe=at(d,p+11).to_i64() }
+  else if m==0xc0 || m==0xc1 || m==0xc2 {
+   if !cs.is_empty() { break }
+   slow=m==0xc2
+   h=be16(d,p+1)
+   w=be16(d,p+3)
+   let n = at(d,p+5).to_u64()
+   if w==0 || h==0 || n==0 || n>4 || at(d,p)!=8 { return (0,0,0,move none2) }
+   for c in 0..n { let o = p+6+c*3; let s = at(d,o+1).to_u64(); cs.push(JComp{id:at(d,o),h:std.num.clamp(s>>4,1,4),v:std.num.clamp(s&15,1,4),tq:(at(d,o+2)&3).to_u64(),bw:0,bh:0,co:[],dc:0,td:0,ta:0}); mh=std.num.max(mh,cs[c].h); mv=std.num.max(mv,cs[c].v) }
+   for c in 0..n { cs[c].bw=(w+mh*8-1)/(mh*8)*cs[c].h; cs[c].bh=(h+mv*8-1)/(mv*8)*cs[c].v; cs[c].co=Vec.filled<i16>(cs[c].bw*cs[c].bh*64,0) }
+  }
+  else if m==0xda {
+   if cs.is_empty() { break }
+   let n = at(d,p).to_u64()
+   let which:Vec<u64> = []
+   for c in 0..n { let id = at(d,p+1+c*2); let t = at(d,p+2+c*2); for z in 0..cs.len() { if cs[z].id==id && which.len()<=z { cs[z].td=(t>>4&3).to_u64(); cs[z].ta=(t&3).to_u64(); which.push(z); break } } }
+   let o = p+1+n*2
+   let s = JScan{ss:at(d,o).to_u64(),se:std.num.min(at(d,o+1).to_u64(),63),ah:(at(d,o+2)>>4).to_u32(),al:(at(d,o+2)&15).to_u32(),run:0,slow:slow}
+   if s.al>13 { break }
+   let b = JBits{p:end,hold:0,n:0,over:false}
+   for z in 0..cs.len() { cs[z].dc=0 }
+   seen=true
+   let alone = which.len()==1
+   if which.is_empty() { i=end; continue }
+   let c0 = which[0]
+   let mx = if alone { (w*cs[c0].h+mh*8-1)/(mh*8) } else { (w+mh*8-1)/(mh*8) }
+   let my = if alone { (h*cs[c0].v+mv*8-1)/(mv*8) } else { (h+mv*8-1)/(mv*8) }
+   let left = gap
+   let u:u64 = 0
+   let total = mx*my
+   while u<total {
+    if gap>0 && left==0 {
+     // A mark where decoding starts afresh; after damage, the next one that can be found.
+     b.n=0
+     b.hold=0
+     b.over=false
+     s.run=0
+     left=gap
+     while b.p+1<d.len() && !(d[b.p]==255 && d[b.p+1]!=0 && d[b.p+1]!=255) { b.p+=1 }
+     if at(d,b.p+1)>=0xd0 && at(d,b.p+1)<=0xd7 { b.p+=2 } else { break }
+     for z in 0..cs.len() { cs[z].dc=0 }
+    }
+    if b.over && b.n==0 && gap==0 { break }
+    if alone { block(d,mut b,mut cs[c0],((u/mx)*cs[c0].bw+u%mx)*64,dc,ac,q,mut s) }
+    else { for z in which { let ch = cs[z].h; let cv = cs[z].v; for y in 0..cv { for x in 0..ch { let bo = ((u/mx*cv+y)*cs[z].bw+u%mx*ch+x)*64; block(d,mut b,mut cs[z],bo,dc,ac,q,mut s) } } } }
+    if b.over && b.n<8 && gap==0 && b.p+2>=d.len() { break }
+    u+=1
+    if gap>0 { left-=1 }
+   }
+   i=b.p
+   while i+1<d.len() && !(d[i]==255 && d[i+1]!=0 && d[i+1]!=255 && !(d[i+1]>=0xd0 && d[i+1]<=0xd7)) { i+=1 }
+   continue
+  }
+  i=end
+ }
+ if cs.is_empty() || !seen { return (0,0,0,move none2) }
+ let n = cs.len()
+ let out = Vec.filled<u8>(w*h*n,0)
+ for c in 0..n {
+  let sx = mh/cs[c].h
+  let sy = mv/cs[c].v
+  let pw = cs[c].bw*8
+  let plane = Vec.filled<u8>(pw*cs[c].bh*8,0)
+  for by in 0..cs[c].bh { for bx in 0..cs[c].bw {
+   let o = (by*cs[c].bw+bx)*64
+   let t:[f32;64] = [0.0;64]
+   for z in 0u64..64 { let v = cs[c].co[o+z]; if v!=0 { t[z]=v.to_f32()*q[cs[c].tq*64+z].to_f32() } }
+   for z in 0u64..8 { turn8(mut t,z*8,1) }
+   for z in 0u64..8 { turn8(mut t,z,8) }
+   for y in 0u64..8 { for x in 0u64..8 { plane[(by*8+y)*pw+bx*8+x]=std.f32.clamp(t[y*8+x]+128.5,0.0,255.0).to_u8() } }
+  } }
+  for y in 0..h { for x in 0..w { out[(y*w+x)*n+c]=plane[std.num.min(y/sy,cs[c].bh*8-1)*pw+std.num.min(x/sx,pw-1)] } }
+ }
+ let ids = n==3 && cs[0].id==82 && cs[1].id==71 && cs[2].id==66
+ let turn = (n==3 && adobe!=0 && !ids) || (n==4 && adobe==2)
+ if turn {
+  let k:u64 = 0
+  while k<out.len() {
+   let y = out[k].to_f32()
+   let b = out[k+1].to_f32()-128.0
+   let r = out[k+2].to_f32()-128.0
+   let rr = std.f32.clamp(y+1.402*r+0.5,0.0,255.0).to_u8()
+   let gg = std.f32.clamp(y-0.344136*b-0.714136*r+0.5,0.0,255.0).to_u8()
+   let bb = std.f32.clamp(y+1.772*b+0.5,0.0,255.0).to_u8()
+   if n==3 { out[k]=rr; out[k+1]=gg; out[k+2]=bb } else { out[k]=255-rr; out[k+1]=255-gg; out[k+2]=255-bb }
+   k+=n
+  }
+ }
+ (w,h,n,move out)
+}

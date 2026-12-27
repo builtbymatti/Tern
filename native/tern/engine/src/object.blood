@@ -1,0 +1,211 @@
+namespace engine
+// The eight kinds of thing a PDF is made of, and how they are read. A number is a number: PDF's integers all fit
+// into a double. A stream's bytes stay where they are, in the file.
+enum Obj { Null, Flag{on:bool}, Num{v:f64}, Name{s:str}, Text{b:Vec<u8>}, List{items:Vec<Obj>}, Dict{d:Dict}, Stream{d:Dict,from:u64,len:u64,num:u32,gen:u32}, Ref{n:u32,g:u32}, Word{s:str}, End }
+struct Dict { keys:Vec<str>, vals:Vec<Obj> }
+const DEEP:u64 = 64
+// The first pair is always empty: it is what a key that is not there gives back.
+fn Dict.new() -> Dict { let k:Vec<str> = [""]; let v:Vec<Obj> = [Obj.Null]; Dict{keys:move k,vals:move v} }
+fn Dict.spot(d:Dict,k:str) -> u64 { for i in 1..d.keys.len() { if d.keys[i]==k { return i } }; 0 }
+fn Dict.has(d:Dict,k:str) -> bool { d.spot(k)>0 }
+// The entry as it was written, which may be a reference.
+fn Dict.raw(d:Dict,k:str) -> view Obj from { d } { d.vals[d.spot(k)] }
+fn Dict.put(mut d:Dict,k:str,move v:Obj) {
+ let i = d.spot(k)
+ if i>0 { d.vals[i]=move v; return }
+ d.keys.push(k.clone())
+ d.vals.push(move v)
+}
+fn Dict.drop(mut d:Dict,k:str) {
+ let i = d.spot(k)
+ if i>0 { let _ = d.keys.try_remove(i); let _ = d.vals.try_remove(i) }
+}
+fn num_of(o:Obj,or:f64=0.0) -> f64 { if o is .Num(v) { v } else { or } }
+fn is_num(o:Obj) -> bool { o is .Num(_) }
+fn int_of(o:Obj,or:i64=0) -> i64 { if o is .Num(v) { v.to_i64() } else { or } }
+fn count_of(o:Obj) -> u64 { if o is .Num(v) { if v>0.0 { v.to_u64() } else { 0 } } else { 0 } }
+fn is_name(o:Obj,s:str) -> bool { if o is .Name(n) { n==s } else { false } }
+fn name_of(o:Obj) -> str { if o is .Name(n) { n.clone() } else { "" } }
+fn is_null(o:Obj) -> bool { o is .Null }
+fn number(v:f64) -> Obj { Obj.Num(v) }
+fn named(s:str) -> Obj { Obj.Name(s.clone()) }
+fn ref_of(o:Obj) -> u32 { if o is .Ref{n,..} { n } else { 0 } }
+fn skip_space(d:[u8],mut i:u64) {
+ while i<d.len() {
+  let c = d[i]
+  if is_space(c) { i+=1 } else if c=='%' { while i<d.len() && d[i]!=10 && d[i]!=13 { i+=1 } } else { return }
+ }
+}
+// "12", "-.5", "+3.", and what broken writers make of it: "--5", "1.2.3", "0.-05", "1e5" never means an exponent.
+fn read_num(d:[u8],mut i:u64) -> f64 {
+ let minus = false
+ while i<d.len() && (d[i]=='-' || d[i]=='+') { if d[i]=='-' { minus=true }; i+=1 }
+ let whole:u64 = 0
+ let digits:u64 = 0
+ while i<d.len() && is_digit(d[i]) { if digits<18 { whole=whole*10+(d[i]-48).to_u64(); digits+=1 }; i+=1 }
+ let v = whole.to_f64()
+ if i<d.len() && d[i]=='.' {
+  i+=1
+  let part:u64 = 0
+  let scale:f64 = 1.0
+  while i<d.len() && (is_digit(d[i]) || d[i]=='-') { if d[i]!='-' && scale<1e15 { part=part*10+(d[i]-48).to_u64(); scale*=10.0 }; i+=1 }
+  v+=part.to_f64()/scale
+  while i<d.len() && (is_digit(d[i]) || d[i]=='.') { i+=1 }
+ }
+ if minus { 0.0-v } else { v }
+}
+fn read_name(d:[u8],mut i:u64) -> str {
+ let from = i
+ let plain = true
+ while i<d.len() && is_plain(d[i]) { if d[i]=='#' || d[i]>=128 { plain=false }; i+=1 }
+ if plain { return std.text.from_utf8_slice(d[from..i]) ?? "" }
+ let out:Vec<u8> = []
+ let k = from
+ while k<i {
+  if d[k]=='#' && k+2<i+0 && hex_of(d[k+1])<16 && hex_of(d[k+2])<16 { out.push(hex_of(d[k+1])*16+hex_of(d[k+2])); k+=3; continue }
+  if d[k]=='#' && k+3==i && hex_of(d[k+1])<16 && hex_of(d[k+2])<16 { out.push(hex_of(d[k+1])*16+hex_of(d[k+2])); k+=3; continue }
+  out.push(d[k])
+  k+=1
+ }
+ latin(out)
+}
+fn read_text(d:[u8],mut i:u64) -> Vec<u8> {
+ let out:Vec<u8> = []
+ let level:u64 = 1
+ while i<d.len() {
+  let c = d[i]
+  i+=1
+  if c=='(' { level+=1; out.push(c) }
+  else if c==')' { level-=1; if level==0 { return out }; out.push(c) }
+  else if c==92 {
+   let e = at(d,i)
+   i+=1
+   if e=='n' { out.push(10) } else if e=='r' { out.push(13) } else if e=='t' { out.push(9) } else if e=='b' { out.push(8) } else if e=='f' { out.push(12) }
+   else if e==13 { if at(d,i)==10 { i+=1 } } else if e==10 {}
+   else if e>=48 && e<=55 {
+    let v = (e-48).to_u32()
+    for _ in 0u64..2 { let o = at(d,i); if o>=48 && o<=55 && i<d.len() { v=v*8+(o-48).to_u32(); i+=1 } else { break } }
+    out.push((v&255).to_u8())
+   } else { out.push(e) }
+  } else if c==13 { if at(d,i)==10 { i+=1 }; out.push(10) }
+  else { out.push(c) }
+ }
+ out
+}
+fn read_hex(d:[u8],mut i:u64) -> Vec<u8> {
+ let out:Vec<u8> = []
+ let half:u8 = 255
+ while i<d.len() {
+  let c = d[i]
+  i+=1
+  if c=='>' { break }
+  let h = hex_of(c)
+  if h>15 { continue }
+  if half==255 { half=h } else { out.push(half*16+h); half=255 }
+ }
+ if half!=255 { out.push(half*16) }
+ out
+}
+// One object. Anything that is not one comes back as a word: an operator, or `endobj`, or rubbish.
+fn read_obj(d:[u8],mut i:u64,deep:u64=0,refs:bool=true) -> Obj {
+ skip_space(d,mut i)
+ if i>=d.len() { return .End }
+ let c = d[i]
+ if is_digit(c) || c=='-' || c=='+' || c=='.' {
+  let from = i
+  let v = read_num(d,mut i)
+  if i==from { i+=1; return .Null }
+  // Two whole numbers and an R are a reference.
+  if refs && is_digit(c) && v>=0.0 && v<4.0e9 && v==v.floor() {
+   let j = i
+   if j<d.len() && is_space(d[j]) {
+    skip_space(d,mut j)
+    if is_digit(at(d,j)) {
+     let g = read_num(d,mut j)
+     if j<d.len() && is_space(d[j]) {
+      skip_space(d,mut j)
+      if at(d,j)=='R' && !is_plain(if j+1<d.len() { d[j+1] } else { 32 }) { i=j+1; return .Ref{n:v.to_u32(),g:g.to_u32()} }
+     }
+    }
+   }
+  }
+  return .Num(v)
+ }
+ if c=='/' { i+=1; return .Name(read_name(d,mut i)) }
+ if c=='(' { i+=1; return .Text(read_text(d,mut i)) }
+ if c=='<' {
+  if at(d,i+1)!='<' { i+=1; return .Text(read_hex(d,mut i)) }
+  i+=2
+  if deep>DEEP { return .Null }
+  return .Dict(read_dict(d,mut i,deep+1,refs))
+ }
+ if c=='[' {
+  i+=1
+  let items:Vec<Obj> = []
+  if deep>DEEP { return .Null }
+  while i<d.len() {
+   skip_space(d,mut i)
+   if at(d,i)==']' { i+=1; break }
+   let before = i
+   let o = read_obj(d,mut i,deep+1,refs)
+   if o is .End { break }
+   if o is .Word(w) {
+    if w=="endobj" || w=="stream" || w=="endstream" { i=before; break }
+    if w=="null" { items.push(.Null) }
+    continue
+   }
+   items.push(move o)
+  }
+  return .List(move items)
+ }
+ if is_mark(c) { i+=1; return .Word(latin(d[i-1..i])) }
+ let from = i
+ while i<d.len() && is_plain(d[i]) { i+=1 }
+ let w = latin(cut(d,from,std.num.min(i-from,127)))
+ if w=="true" { .Flag(true) } else if w=="false" { .Flag(false) } else if w=="null" { .Null } else { .Word(move w) }
+}
+fn read_dict(d:[u8],mut i:u64,deep:u64,refs:bool) -> Dict {
+ let out = Dict.new()
+ while i<d.len() {
+  skip_space(d,mut i)
+  if at(d,i)=='>' { i+=1; if at(d,i)=='>' { i+=1 }; break }
+  if at(d,i)!='/' {
+   // Not a key. Step over it, but never out of the object.
+   let before = i
+   let o = read_obj(d,mut i,deep,refs)
+   if o is .End { break }
+   if o is .Word(w) { if w=="endobj" || w=="stream" { i=before; break } }
+   if i==before { i+=1 }
+   continue
+  }
+  i+=1
+  let k = read_name(d,mut i)
+  skip_space(d,mut i)
+  if at(d,i)=='>' && at(d,i+1)=='>' { i+=2; break }
+  let before = i
+  let v = read_obj(d,mut i,deep,refs)
+  if v is .End { break }
+  if v is .Word(w) { if w=="endobj" || w=="stream" { i=before; break }; continue }
+  // The first of two equal keys wins in no document I know of, the last in all of them.
+  out.put(k,move v)
+ }
+ out
+}
+test "numbers the way writers really write them" {
+ for (s,v) in [("12",12.0f64),("-.5",-0.5),("+3.",3.0),("--5",-5.0),("0.05",0.05),("1.2.3",1.2),("4.",4.0),("-0",0.0)] {
+  let i:u64 = 0
+  assert (read_num(s,mut i)-v).abs()<1e-12
+  assert i==s.len()
+ }
+}
+test "objects, nested and broken" {
+ let i:u64 = 0
+ let o = read_obj("<</A 1/B[1 2 R 3]/C(a\\(b\\051\\n)/D<48 65 6c6>/E/x#20y>> tail",mut i)
+ let .Dict(d) = o else { assert false; return }
+ assert num_of(d.raw("A"))==1.0
+ if d.raw("B") is .List(l) { assert l.len()==2 && ref_of(l[0])==1 && num_of(l[1])==3.0 } else { assert false }
+ if d.raw("C") is .Text(b) { assert b.view_of().eq("a(b)\n") } else { assert false }
+ if d.raw("D") is .Text(b) { assert b.view_of().eq("Hel`") } else { assert false }
+ assert is_name(d.raw("E"),"x y")
+ for bad in ["<<","[[[[","<</A","(((","<</A<</B>>","/","<","[1 2 R","%","<</A 1 endobj"] { let k:u64 = 0; let _ = read_obj(bad,mut k); assert k<=bad.len()+1 }
+}

@@ -45,6 +45,7 @@ priv fn make_home() needs { Mac } {
  make_light(home)
  let list = known()
  let sheets = many()
+ let covers = many()
  let n = std.num.max(count(list),1)
  for i in 0..n {
   let own = count(list)==0
@@ -71,11 +72,13 @@ priv fn make_home() needs { Mac } {
   let seen = msg(shelf(),c"objectForKey:",path)
   if seen!=0 { wear(v,seen) }
   let job = many()
-  set(job,c"addObject:",msg(Mac.cls(c"NSURL"),c"fileURLWithPath:",path))
-  set(job,c"addObject:",v)
-  enqueue(lane_of(c"covers",2),c"cover:",job)
+  for o in [path,v] { set(job,c"addObject:",o) }
+  set(covers,c"addObject:",job)
  }
  keep(c"sheets",sheets)
+ let batch = many()
+ for o in [engine_take(),covers] { if o!=0 { set(batch,c"addObject:",o) } }
+ if count(batch)==2 { enqueue(lane_of(c"covers",1),c"cover:",batch) }
  let open = worded(home,box(0.0,0.0,190.0,44.0),ns(c""),1,SOLID)
  round_to(layer(open),12.0)
  place(pinned(open,c"words"),box(22.0,label_top(22.0,15.0),100.0,label_height(15.0)))
@@ -183,16 +186,29 @@ priv fn home_layout() needs { Mac } {
  place(get(c"dropWords"),box(((r.w-300.0)/2.0).round(),label_top(y+68.0,14.0),300.0,d.h))
  place(get(c"homeSettings"),box(r.w-EDGE-CELL,8.0,CELL,CELL))
 }
-// Background thread: only the first page, only as large as it is shown.
-priv fn cover(me:u64,job:u64) needs { Mac } {
+// Background thread: only the first page, only as large as it is shown. One engine draws all of them and then
+// makes room for a fresh one, which waits for the document that is picked up.
+priv fn cover(me:u64,batch:u64) needs { Mac } {
  let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
- let d = auto(msg(alloc(c"PDFDocument"),c"initWithURL:",item(job,0)))
- let p = if d==0 || yes(d,c"isLocked") { 0u64 } else { msg(d,c"pageAtIndex:",0) }
- if p!=0 {
-  let im = Mac.pair(p,Mac.sel(c"thumbnailOfSize:forBox:"),464.0,600.0,1)
-  let image = msg(im,c"CGImageForProposedRect:context:hints:")
+ let h = item(batch,0)
+ let list = item(batch,1)
+ for i in 0..count(list) {
+  let job = item(list,i)
+  if h==0 || pinned(h,c"broken")!=0 { if h!=0 { engine_gone(h) }; h=engine_new() }
+  let facts = engine_open(h,item(job,0),0)
+  if word_of(facts,0)!=0 || word_of(facts,4)==0 { continue }
+  let w = real_of(facts,28)-real_of(facts,20)
+  let t = real_of(facts,32)-real_of(facts,24)
+  let turn = word_of(facts,36)
+  if turn%180!=0 { let x = w; w=t; t=x }
+  if w<=0.0 || t<=0.0 { continue }
+  let k = low(464.0/w,600.0/t)
+  let pw = high((w*k).round(),1.0).to_u64()
+  let ph = high((t*k).round(),1.0).to_u64()
+  let image = engine_picture(h,draw_request(0,turn,pw,ph,0,0,pw,ph,[]),pw,ph)
   if image!=0 { set(job,c"addObject:",image); set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"covered:"),job,0) }
  }
+ if h!=0 { set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"homeward:"),h,0) }
  set(pool,c"drain")
 }
 priv fn wear(v:u64,image:u64) needs { Mac } {
@@ -206,7 +222,7 @@ priv fn wear(v:u64,image:u64) needs { Mac } {
  if first && msg(v,c"window")!=0 { tween(pic,c"opacity",scalar(0.0),scalar(1.0),0.16) }
 }
 priv fn covered(job:u64) needs { Mac } {
- set(shelf(),c"setObject:forKey:",item(job,2),pinned(item(job,1),c"path"))
+ set(shelf(),c"setObject:forKey:",item(job,2),item(job,0))
  wear(item(job,1),item(job,2))
 }
 priv fn sheet_under(e:u64) -> u64 needs { Mac } {

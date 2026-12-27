@@ -99,11 +99,11 @@ priv fn head_seam() needs { Mac } {
 priv fn under_rail() -> f64 needs { Mac } {
  let c = bounds_of(clip())
  if c.x<=0.0 || !rail_open() { return 0.0 }
- // Sheets can differ in width, so the neighbours count too. PDFKit's own list of visible pages runs late.
- let i = here()
+ // Sheets can differ in width, so every one in view counts.
+ let near = pages_seen(c.y,c.y+c.h)
  let left = c.x
- for k in (if i>0 { i-1 } else { 0 })..std.num.min(i+2,pages()) { left=low(left,sheet_of(page_at(k)).x) }
- hold((c.x-left)*unit(),0.0,SIDE)
+ for k in near.at..near.at+near.len { left=low(left,seat_on(k).x) }
+ hold(c.x-left,0.0,SIDE)
 }
 priv fn side_seam() needs { Mac } {
  let v = get(c"sideSeam")

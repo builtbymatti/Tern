@@ -1,0 +1,38 @@
+namespace engine
+// Pictures of a document. The interpreter only says which one goes where; the pixels are unpacked later, many at once.
+struct Pic {
+ o:Obj, own:Vec<u8>, w:u64, h:u64, vw:u64, vh:u64, bits:u64, space:Space, stencil:bool, dec:Vec<f64>, veil:u32, key:Vec<f64>, matte:bool, left:str, how:Dict, smooth:bool,
+}
+struct Album { pics:Vec<Pic>, by:Map<u32,u32> }
+fn Album.new() -> Album { Album{pics:[],by:Map.new()} }
+fn picture(f:File,mut k:Keep,mut a:Album,res:Dict,o:Obj,num:u32,deep:u64) -> u32 {
+ if num>0 { if a.by.get_view(num) is .Some(i) { return i.to_owned() } }
+ let .Stream{d,..} = o else { return NO }
+ let p = describe(f,mut k,res,d)
+ p.o=o.clone()
+ if p.w==0 || p.h==0 || p.w>200_000 || p.h>200_000 || p.w*p.h>1_000_000_000 { return NO }
+ if deep==0 {
+  let m = f.val(mut k,d,"SMask")
+  let hard = f.val(mut k,d,"Mask")
+  if m is .Stream{..} { p.veil=picture(f,mut k,mut a,res,m,ref_of(d.raw("SMask")),1) }
+  else if hard is .Stream{..} { p.veil=picture(f,mut k,mut a,res,hard,ref_of(d.raw("Mask")),1) }
+  else if hard is .List(l) { p.key=numbers(l) }
+  if p.veil!=NO { p.vw=a.pics[p.veil.to_u64()].w; p.vh=a.pics[p.veil.to_u64()].h }
+ }
+ a.pics.push(move p)
+ let i = (a.pics.len()-1).to_u32()
+ if num>0 { a.by.insert(num,i) }
+ i
+}
+fn describe(f:File,mut k:Keep,res:Dict,d:Dict) -> Pic {
+ let w = f.val2(mut k,d,"Width","W")
+ let h = f.val2(mut k,d,"Height","H")
+ let st = f.val2(mut k,d,"ImageMask","IM") is .Flag(true)
+ let cs = f.val2(mut k,d,"ColorSpace","CS")
+ let b = f.val2(mut k,d,"BitsPerComponent","BPC")
+ let dec = f.val2(mut k,d,"Decode","D")
+ let sm = f.val2(mut k,d,"Interpolate","I") is .Flag(true)
+ // No colour space given is told apart by an empty table: the picture itself will say.
+ let space = if cs is .Null { Space.Card{base:Box.new(Space.Gray),table:[]} } else { read_space(f,mut k,res,cs,0) }
+ Pic{o:.Null,own:[],w:count_of(w),h:count_of(h),vw:0,vh:0,bits:if st { 1 } else { count_of(b) },space:move space,stencil:st,dec:numbers(f.items(mut k,dec)),veil:NO,key:[],matte:false,left:"",how:Dict.new(),smooth:sm}
+}

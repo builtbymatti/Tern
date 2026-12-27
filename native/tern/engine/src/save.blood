@@ -1,0 +1,237 @@
+namespace engine
+// A new file with the reader's changes. The file that was opened is never written to.
+// Objects keep their numbers, so what was locked stays locked with the same key, and only what can still be reached
+// from the first object is written: a page that was taken out is really gone.
+struct Leaf { from:u32, turn:u32, changes:Vec<u8> }
+struct Out { b:Vec<u8>, salt:Vec<u8>, serial:u32 }
+fn Out.say(mut o:Out,s:str) { o.b.push_bytes(s) }
+fn shut(l:Lock,c:Cipher,mut o:Out,d:[u8],num:u32,gen:u32) -> Vec<u8> {
+ if !l.on || c is .Plain { return d.to_vec() }
+ if c is .Rc4 && !l.five { return unlocked(l,c,d,num,gen) }
+ // A fresh start block for every string and stream.
+ let seed = o.salt.clone()
+ o.serial+=1
+ seed.push_u32_le(o.serial)
+ let iv = cut(std.crypto.sha256(seed).to_vec(),0,16).to_vec()
+ let body = d.to_vec()
+ let n = 16-body.len()%16
+ for _ in 0..n { body.push(n.to_u8()) }
+ let key = if l.five { l.key.clone() } else {
+  let m = l.key.clone()
+  m.push((num&255).to_u8())
+  m.push((num>>8&255).to_u8())
+  m.push((num>>16&255).to_u8())
+  m.push((gen&255).to_u8())
+  m.push((gen>>8&255).to_u8())
+  m.push_bytes("sAlT")
+  cut(std.crypto.md5(m).to_vec(),0,l.key.len()+5).to_vec()
+ }
+ let out = iv.clone()
+ out.push_bytes(aes_shut(key,iv,body))
+ out
+}
+const HEX:str = "0123456789ABCDEF"
+fn Out.name(mut o:Out,s:str) {
+ o.b.push('/')
+ for ch in s.chars() {
+  let c = ch
+  // Bytes above the plain letters were read as the letters with the same numbers.
+  if c>32 && c<127 && c!=35 && is_plain(c.to_u8()) { o.b.push(c.to_u8()) } else { o.b.push('#'); o.b.push(HEX.byte((c>>4&15).to_u64())); o.b.push(HEX.byte((c&15).to_u64())) }
+ }
+}
+fn Out.obj(mut o:Out,l:Lock,x:Obj,num:u32,gen:u32,deep:u64) {
+ if deep>80 { o.say("null"); return }
+ match x {
+  .Flag(on) => { o.say(if on { "true" } else { "false" }) }
+  .Num(v) => { o.say(plain_num(v)) }
+  .Name(s) => { o.name(s) }
+  .Text(b) => { let c = shut(l,l.text,mut o,b,num,gen); o.b.push('<'); for y in c { o.b.push(HEX.byte((y>>4).to_u64())); o.b.push(HEX.byte((y&15).to_u64())) }; o.b.push('>') }
+  .List(v) => { o.b.push('['); for i in 0..v.len() { if i>0 { o.b.push(' ') }; o.obj(l,v[i],num,gen,deep+1) }; o.b.push(']') }
+  .Dict(d) => { o.dict(l,d,num,gen,deep) }
+  .Stream{d,..} => { o.dict(l,d,num,gen,deep) }
+  .Ref{n,g} => { o.say("$n $g R") }
+  _ => { o.say("null") }
+ }
+}
+fn Out.dict(mut o:Out,l:Lock,d:Dict,num:u32,gen:u32,deep:u64) {
+ o.say("<<")
+ for i in 1..d.keys.len() { o.name(d.keys[i]); o.b.push(' '); o.obj(l,d.vals[i],num,gen,deep+1) }
+ o.say(">>")
+}
+fn refs_in(x:Obj,mut out:Vec<u32>,deep:u64) {
+ if deep>80 { return }
+ match x {
+  .Ref{n,..} => { out.push(n) }
+  .List(v) => { for y in v { refs_in(y,mut out,deep+1) } }
+  .Dict(d) => { for i in 1..d.keys.len() { refs_in(d.vals[i],mut out,deep+1) } }
+  .Stream{d,..} => { for i in 1..d.keys.len() { refs_in(d.vals[i],mut out,deep+1) } }
+  _ => {}
+ }
+}
+fn point_to(n:u32) -> Obj { Obj.Ref{n:n,g:0} }
+struct Fresh { by:Map<u32,Obj>, body:Map<u32,Vec<u8>>, next:u32 }
+fn Fresh.add(mut f:Fresh,move o:Obj) -> u32 { let n = f.next; f.next+=1; f.by.insert(n,move o); n }
+fn mark_obj(mut w:Fresh,c:Change,page:u32) -> u32 {
+ let d = note_dict(c)
+ let look = Dict.new()
+ look.put("Type",named("XObject"))
+ look.put("Subtype",named("Form"))
+ look.put("BBox",if c.kind==NOTE { box_obj(Area{x0:0.0,y0:0.0,x1:20.0,y1:20.0}) } else { box_obj(hull_of(c.boxes)) })
+ if c.kind==HIGHLIGHT {
+  let g2 = Dict.new()
+  g2.put("BM",named("Multiply"))
+  let gs = Dict.new()
+  gs.put("G",Obj.Dict(move g2))
+  let res = Dict.new()
+  res.put("ExtGState",Obj.Dict(move gs))
+  look.put("Resources",Obj.Dict(move res))
+ }
+ let n = w.add(Obj.Dict(move look))
+ w.body.insert(n,mark_looks(c))
+ let ap = Dict.new()
+ ap.put("N",point_to(n))
+ d.put("AP",Obj.Dict(move ap))
+ d.put("P",point_to(page))
+ w.add(Obj.Dict(move d))
+}
+fn page_obj(f:File,mut k:Keep,mut w:Fresh,s:Sheet,l:Leaf,num:u32,tree:u32,copy:bool) -> Dict {
+ let d = dict_of(load(f,mut k,s.n))
+ if s.over!=0 { d.put("Resources",Obj.Dict(stock_of(f,mut k,s))) }
+ else if s.home!=s.n && s.home!=0 { let up = dict_of(load(f,mut k,s.home)); d.put("Resources",up.raw("Resources").to_owned()) }
+ d.put("Type",named("Page"))
+ d.put("Parent",point_to(tree))
+ d.put("MediaBox",box_obj(s.media))
+ if s.crop.x0!=s.media.x0 || s.crop.y0!=s.media.y0 || s.crop.x1!=s.media.x1 || s.crop.y1!=s.media.y1 { d.put("CropBox",box_obj(s.crop)) } else { d.drop("CropBox") }
+ if l.turn==0 { d.drop("Rotate") } else { d.put("Rotate",Obj.Num(l.turn.to_f64())) }
+ let ch = changes_of(l.changes)
+ if ch.is_empty() && !copy { return d }
+ if copy { for key in ["StructParents","B","PieceInfo"] { d.drop(key) } }
+ let notes:Vec<Obj> = []
+ if f.val(mut k,d,"Annots") is .List(a) {
+  for i in 0..a.len() {
+   let gone = false
+   let said = NONE64
+   for j in 0..ch.len() { if ch[j].spot.to_u64()==i { if ch[j].op==DROPPED { gone=true } else if ch[j].op==REWORDED { said=j } } }
+   if gone { continue }
+   if said==NONE64 && !copy { notes.push(a[i].clone()); continue }
+   let x = dict_of(f.real(mut k,a[i]))
+   // Two pages cannot share a form field or a mark.
+   if copy { if is_name(x.raw("Subtype"),"Widget") || is_name(x.raw("Subtype"),"Popup") { continue }; x.put("P",point_to(num)); x.drop("Popup") }
+   if said!=NONE64 { x.put("Contents",text_obj(ch[said].words)); x.drop("RC") }
+   if said!=NONE64 && !copy && a[i] is .Ref{n,..} { w.by.insert(n,Obj.Dict(move x)); notes.push(a[i].clone()) } else { notes.push(point_to(w.add(Obj.Dict(move x)))) }
+  }
+ }
+ for c in ch { if c.op==ADDED { notes.push(point_to(mark_obj(mut w,c,num))) } }
+ if notes.is_empty() { d.drop("Annots") } else { d.put("Annots",Obj.List(move notes)) }
+ d
+}
+// `alone` is for taking pages out into a file of their own: nothing but the pages comes along.
+fn save(f:File,mut k:Keep,sheets:Vec<Sheet>,leaves:Vec<Leaf>,alone:bool,salt:[u8]) -> Vec<u8> {
+ let w = Fresh{by:Map.new(),body:Map.new(),next:std.num.max(f.spots.len(),1).to_u32()}
+ let tree = w.next
+ w.next+=1
+ let used:Set<u32> = Set.new()
+ let kept:Set<u32> = Set.new()
+ for l in leaves { let _ = kept.insert(l.from) }
+ let kids:Vec<Obj> = []
+ for l in leaves {
+  if l.from.to_u64()>=sheets.len() { continue }
+  let s = sheets[l.from.to_u64()]
+  let copy = !used.insert(s.n)
+  let n = if copy { let m = w.next; w.next+=1; m } else { s.n }
+  let d = page_obj(f,mut k,mut w,s,l,n,tree,copy)
+  w.by.insert(n,Obj.Dict(move d))
+  kids.push(Obj.Ref{n:n,g:if copy { 0 } else { gen_of(f,s.n) }})
+ }
+ let node = Dict.new()
+ node.put("Type",named("Pages"))
+ node.put("Count",Obj.Num(kids.len().to_f64()))
+ node.put("Kids",Obj.List(move kids))
+ w.by.insert(tree,Obj.Dict(move node))
+ // A page that is no longer there must not come back through a bookmark or a link.
+ for i in 0..sheets.len() { if !used.contains(sheets[i].n) { w.by.insert(sheets[i].n,Obj.Null) } }
+ let old = f.dict(mut k,f.trailer,"Root")
+ let root = Dict.new()
+ if alone { root.put("Type",named("Catalog")); for key in ["OCProperties","Lang"] { if old.has(key) { root.put(key,old.raw(key).to_owned()) } } }
+ else {
+  root=old.clone()
+  // The outline of the text names what was on every page, also on those that are gone.
+  if kept.len()<sheets.len() { for key in ["StructTreeRoot","MarkInfo"] { root.drop(key) } }
+ }
+ root.put("Pages",point_to(tree))
+ let rn = ref_of(f.trailer.raw("Root"))
+ if rn==0 { rn=w.next; w.next+=1 }
+ w.by.insert(rn,Obj.Dict(move root))
+ let tail = Dict.new()
+ tail.put("Root",Obj.Ref{n:rn,g:gen_of(f,rn)})
+ if !alone && f.trailer.has("Info") { tail.put("Info",f.trailer.raw("Info").to_owned()) }
+ if f.lock.on { tail.put("Encrypt",f.trailer.raw("Encrypt").to_owned()) }
+ if f.trailer.has("ID") { tail.put("ID",f.val(mut k,f.trailer,"ID")) }
+ let o = Out{b:[],salt:salt.to_vec(),serial:0}
+ let head = cut(f.d,find(f.d,0,1024,"%PDF-"),8)
+ if head.len()==8 && is_digit(head[5]) && head[6]=='.' && is_digit(head[7]) { o.b.push_bytes(head) } else { o.say("%PDF-1.7") }
+ o.b.push_bytes([10,37,0xe2,0xe3,0xcf,0xd3,10])
+ // Everything that can be reached, once.
+ let todo:Vec<u32> = []
+ refs_in(Obj.Dict(tail.clone()),mut todo,0)
+ let seen:Set<u32> = Set.new()
+ let places:Vec<(u32,u32,u64)> = []
+ let lock_num = ref_of(f.trailer.raw("Encrypt"))
+ let open = no_lock()
+ let i:u64 = 0
+ while i<todo.len() {
+  let n = todo[i]
+  i+=1
+  if n==0 || !seen.insert(n) { continue }
+  let own = w.by.contains(n)
+  let x = if w.by.get_view(n) is .Some(v) { v.to_owned() } else { load(f,mut k,n) }
+  if x is .Null { continue }
+  let gen = gen_of(f,n)
+  places.push((n,gen,o.b.len()))
+  o.say("$n $gen obj\n")
+  // The lock itself is never locked, and its strings must come out as they went in.
+  let plain = n==lock_num
+  if w.body.get_view(n) is .Some(b) {
+   let body = shut(f.lock,f.lock.stream,mut o,b.view_of(),n,gen)
+   let d = dict_of(move x)
+   d.put("Length",Obj.Num(body.len().to_f64()))
+   o.dict(f.lock,d,n,gen,0)
+   o.say("\nstream\n")
+   o.b.push_bytes(body)
+   o.say("\nendstream")
+   refs_in(Obj.Dict(move d),mut todo,0)
+  } else if x is .Stream{d,..} {
+   let raw = f.raw_of(mut k,x)
+   let e = d.clone()
+   e.put("Length",Obj.Num(raw.len().to_f64()))
+   o.dict(f.lock,e,n,gen,0)
+   o.say("\nstream\n")
+   o.b.push_bytes(raw)
+   o.say("\nendstream")
+   refs_in(Obj.Dict(move e),mut todo,0)
+  } else {
+   if plain { o.obj(open,x,n,gen,0) } else { o.obj(f.lock,x,n,gen,0) }
+   refs_in(x,mut todo,0)
+  }
+  let _ = own
+  o.say("\nendobj\n")
+ }
+ places.sort()
+ let at0 = o.b.len()
+ o.say("xref\n0 1\n0000000000 65535 f \n")
+ let j:u64 = 0
+ while j<places.len() {
+  let e = j
+  while e<places.len() && places[e].0==places[j].0+(e-j).to_u32() { e+=1 }
+  o.say("${places[j].0} ${e-j}\n")
+  for q in j..e { o.say("${digits(places[q].2,10)} ${digits(places[q].1.to_u64(),5)} n \n") }
+  j=e
+ }
+ tail.put("Size",Obj.Num(w.next.to_f64()))
+ o.say("trailer\n")
+ o.dict(open,tail,0,0,0)
+ o.say("\nstartxref\n$at0\n%%EOF\n")
+ o.b
+}
+fn digits(v:u64,n:u64) -> str { let s = "$v"; while s.len()<n { s="0$s" }; s }
+fn gen_of(f:File,n:u32) -> u32 { let i = n.to_u64(); if i<f.spots.len() && f.spots[i].kind==1 { let p:u64 = 0; if head_at(f.d,f.spots[i].at,mut p) is .Some((_,g2)) { return g2 } }; 0 }

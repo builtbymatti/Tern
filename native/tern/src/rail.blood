@@ -138,37 +138,41 @@ priv fn rail_fill(reset:bool) needs { Mac } {
   row_paint(v)
   if msg(pinned(v,c"pic"),c"contents")==0 { set(missing,c"addObject:",pinned(v,c"page")) }
  }
- if count(missing)>0 {
-  let lane = lane_of(c"pictures",1)
-  set(lane,c"cancelAllOperations")
-  for j in 0..count(missing) {
-   let job = many()
-   set(job,c"addObject:",item(missing,j))
-   set(job,c"addObject:",get(c"thumbs"))
-   set(job,c"addObject:",scalar(h*2.0))
-   enqueue(lane,c"picture:",job)
-  }
- }
+ // Rows that have left the screen no longer need a picture, so what is still waiting is asked for afresh.
+ let waiting = get(c"waiting")
+ for j in 0..count(waiting) { set(item(waiting,j),c"cancel") }
+ let orders = many()
+ for j in 0..count(missing) { set(orders,c"addObject:",picture_order(item(missing,j),h)) }
+ keep(c"waiting",orders)
  raise(c"filling",false)
+}
+// How many pixels a page gets on its small sheet.
+priv fn picture_size(p:u64,h:f64) -> (u64,u64) needs { Mac } {
+ let s = page_size(p)
+ let k = low(SHEET_W*2.0/s.x,h*2.0/s.y)
+ (high((s.x*k).round(),1.0).to_u64(),high((s.y*k).round(),1.0).to_u64())
+}
+priv fn picture_order(p:u64,h:f64) -> u64 needs { Mac } {
+ let (w,t) = picture_size(p,h)
+ let job = many()
+ let ask_for = draw_request(source_of(p),turn_of(p),w,t,0,0,w,t,bytes_of(pinned(p,c"changes")))
+ for o in [engine(),p,data_of(ask_for),number(w),number(t)] { set(job,c"addObject:",o) }
+ errand(c"picture:",job,IDLE)
 }
 // Background thread. Nothing here may touch a view.
 priv fn picture(me:u64,job:u64) needs { Mac } {
  let pool = msg(Mac.cls(c"NSAutoreleasePool"),c"new")
- let p = item(job,0)
- let cache = item(job,1)
- // A page that has been deleted since then has nothing left to draw from.
- if msg(cache,c"objectForKey:",p)==0 && msg(p,c"document")!=0 {
-  let im = Mac.pair(p,Mac.sel(c"thumbnailOfSize:forBox:"),SHEET_W*2.0,scalar_of(item(job,2)),1)
-  let image = msg(im,c"CGImageForProposedRect:context:hints:")
-  if image!=0 { set(cache,c"setObject:forKey:cost:",image,p,Mac.image_width(image)*Mac.image_height(image)*4) }
- }
- set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"pictured:"),p,0)
+ let image = engine_picture(item(job,0),bytes_of(item(job,2)),count_of(item(job,3)),count_of(item(job,4)))
+ if image!=0 { set(job,c"addObject:",image); set(me,c"performSelectorOnMainThread:withObject:waitUntilDone:",Mac.sel(c"pictured:"),job,0) }
  set(pool,c"drain")
 }
-priv fn pictured(p:u64) needs { Mac } {
+priv fn pictured(job:u64) needs { Mac } {
  let list = get(c"list")
- let image = msg(get(c"thumbs"),c"objectForKey:",p)
- if list==0 || image==0 { return }
+ let p = item(job,1)
+ let image = item(job,5)
+ if item(job,0)!=engine() { return }
+ set(get(c"thumbs"),c"setObject:forKey:cost:",image,p,Mac.image_width(image)*Mac.image_height(image)*4)
+ if list==0 { return }
  let rows = msg(list,c"subviews")
  for j in 0..count(rows) {
   let v = item(rows,j)
@@ -186,11 +190,7 @@ priv fn redraw(p:u64) needs { Mac } {
  let cache = get(c"thumbs")
  if cache==0 || p==0 { return }
  set(cache,c"removeObjectForKey:",p)
- let job = many()
- set(job,c"addObject:",p)
- set(job,c"addObject:",cache)
- set(job,c"addObject:",scalar(slot()*2.0))
- enqueue(lane_of(c"pictures",1),c"picture:",job)
+ let _ = picture_order(p,slot())
 }
 priv fn rail_scroll(y:f64) needs { Mac } {
  let c = msg(get(c"railScroll"),c"contentView")
@@ -266,7 +266,7 @@ priv fn rail_press(e:u64,v:u64) needs { Mac } {
   if kind==10 { if msg(next,c"keyCode")==53 { good=false; break }; continue }
   if kind==6 || kind==2 { set(last,c"release"); last=msg(next,c"retain") }
   let at = spot(last,root())
-  if !lifted && kind==6 && ((at.y-start.y).abs()>4.0 || (at.x-start.x).abs()>6.0) && n>1 && yes(doc(),c"allowsDocumentAssembly") {
+  if !lifted && kind==6 && ((at.y-start.y).abs()>4.0 || (at.x-start.x).abs()>6.0) && n>1 && allows(ARRANGING) {
    lifted=true
    raise(c"lifting",true)
    hover(v,false)

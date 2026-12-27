@@ -37,35 +37,43 @@ priv fn some(o:u64) -> u64 needs { Mac } { if o==0 { msg(Mac.cls(c"NSNull"),c"nu
 priv fn none(o:u64) -> u64 needs { Mac } { if is_a(o,c"NSNull") { 0 } else { o } }
 priv fn pair_of(a:u64,b:u64) -> u64 needs { Mac } { let l = many(); set(l,c"addObject:",a); set(l,c"addObject:",b); l }
 priv fn edit(tag:u64,p:u64,arg:u64) needs { Mac } {
- let d = doc()
+ let list = leaves()
  // What a toast offered to undo is no longer the last change, and the next Undo is about this one.
  toast_hide()
  if pen()!=0 { focus(0) }
- let index = msg(d,c"indexForPage:",p)
- if tag==INSERT || tag==REMOVE || tag==MOVE { remember_order() }
+ let index = index_of(p)
+ let writing = tag==ATTACH || tag==DETACH || tag==REWRITE
+ // What is written on a page joins what was there already, so that has to be known first.
+ if writing && !letters_now(p) { toast(c"This page cannot be written on",c"",0); return }
  match tag {
-  TURN => { record(TURN,p,number(msg(p,c"rotation"))); set(p,c"setRotation:",count_of(arg)) }
-  ATTACH => { record(DETACH,p,arg); set(p,c"addAnnotation:",arg) }
-  DETACH => { record(ATTACH,p,arg); set(p,c"removeAnnotation:",arg) }
-  INSERT => { record(REMOVE,p,arg); set(d,c"insertPage:atIndex:",p,count_of(arg)) }
-  REMOVE => { record(INSERT,p,number(index)); set(d,c"removePageAtIndex:",index) }
+  TURN => { record(TURN,p,number(turn_of(p))); pin(p,c"turn",arg) }
+  ATTACH => { record(DETACH,p,arg); set(pinned(p,c"marks"),c"addObject:",arg) }
+  DETACH => { record(ATTACH,p,arg); set(pinned(p,c"marks"),c"removeObjectIdenticalTo:",arg) }
+  INSERT => { record(REMOVE,p,arg); set(list,c"insertObject:atIndex:",p,count_of(arg)) }
+  REMOVE => { record(INSERT,p,number(index)); set(list,c"removeObjectAtIndex:",index) }
   MOVE => {
    record(MOVE,p,number(index))
-   set(d,c"removePageAtIndex:",index)
-   set(d,c"insertPage:atIndex:",p,count_of(arg))
+   set(list,c"removeObjectAtIndex:",index)
+   set(list,c"insertObject:atIndex:",p,count_of(arg))
   }
-  REWRITE => { let a = item(arg,0); record(REWRITE,p,pair_of(a,some(msg(a,c"contents")))); set(a,c"setContents:",none(item(arg,1))) }
+  REWRITE => { let a = item(arg,0); record(REWRITE,p,pair_of(a,some(pinned(a,c"words")))); pin(a,c"words",none(item(arg,1))) }
   _ => {}
  }
- if tag==TURN || (tag>=INSERT && tag<=MOVE) {
-  set(pdf(),c"layoutDocumentView")
-  trim()
+ if writing { page_changed(p) } else {
+  // Chosen words are places on a page. When pages change places it is clearer to start again.
+  chosen_drop()
+  pin(doc(),c"sizes",0)
+  if tag==TURN { pin(p,c"rev",number(count_of(pinned(p,c"rev"))+1)) }
+  let to = if tag==REMOVE { std.num.min(index,pages()-1) } else { index_of(p) }
+  keep(c"solo",number(to))
+  keep(c"landed",0)
   apply_fit()
+  paint_pages()
   keep(c"shown",0)
   if tag==TURN { row_again(index) } else { rail_fill(true); count_changed() }
-  go(if tag==REMOVE { std.num.min(index,pages()-1) } else { msg(d,c"indexForPage:",p) })
+  go(to)
   if finding() { recount() }
- } else { set(pdf(),c"annotationsChangedOnPage:",p) }
+ }
  if tag!=REMOVE { redraw(p) }
 }
 // The tray is sized for the longest page number, so it is rebuilt when the count changes.
@@ -80,12 +88,20 @@ priv fn count_changed() needs { Mac } {
 }
 priv fn leave_document() needs { Mac } {
  index_drop()
- // Chosen words hold on to the file they come from.
- if pdf()!=0 { set(pdf(),c"clearSelection") }
- set(get(c"pictures"),c"cancelAllOperations")
+ keep(c"chosen",0)
+ keep(c"anchor",0)
+ let old = doc()
+ if old!=0 {
+  leaves_drop()
+  // With the process go the file, its password and every page it had drawn. The next one is already on its way.
+  engine_end(engine())
+  pin(old,c"engine",0)
+  keep(c"doc",0)
+  engine_hatch()
+ }
  set(get(c"thumbs"),c"removeAllObjects")
  for k in [c"note",c"markBar",c"toast",c"settings",c"tip"] { remove(k) }
- for k in [c"noteMark",c"marked",c"markedPage",c"landed",c"shown",c"followed",c"fit",c"slot",c"event",c"annotation",c"contextPage"] { keep(k,0) }
+ for k in [c"noteMark",c"marked",c"markedPage",c"landed",c"solo",c"seats",c"waiting",c"shown",c"followed",c"fit",c"slot",c"event",c"annotation",c"contextPage"] { keep(k,0) }
  raise(c"marking",false)
  clear_history()
 }
@@ -117,12 +133,13 @@ priv fn restyle() needs { Mac } {
  keep(c"night",number(bit(dark())))
  if win()==0 { return }
  set(win(),c"setBackgroundColor:",hue(.Desk))
+ if pdf()!=0 { set(layer(pdf()),c"setBackgroundColor:",cg(hue(.Desk))) }
  if get(c"home")!=0 { make_home() }
  if doc()!=0 {
   note_close(true)
   toast_hide()
   let query = if finding() { auto(msg(msg(get(c"query"),c"stringValue"),c"copy")) } else { 0 }
-  set(pdf(),c"setBackgroundColor:",hue(.Desk))
+  leaves_shade()
   chrome_drop()
   chrome_make()
   keep(c"followed",0)
@@ -134,62 +151,51 @@ priv fn restyle() needs { Mac } {
 priv fn apply_layout() needs { Mac } {
  if doc()==0 { return }
  let i = here()
- let style = pref(c"Layout")
- set(pdf(),c"setDisplayMode:",match style { 1 => 0, 2 => 3, _ => 1 })
- set(pdf(),c"setDisplaysPageBreaks:",1)
- let gap = page_gap()
- let _ = Mac.four(pdf(),Mac.sel(c"setPageBreakMargins:"),gap,6.0,gap,6.0)
- set(pdf(),c"enablePageShadows:",1)
- set(pdf(),c"layoutDocumentView")
- trim()
+ keep(c"solo",number(i))
+ keep(c"landed",page_at(i))
+ keep(c"landedAt",scalar(depth()))
+ raise(c"placing",true)
  apply_fit()
+ raise(c"placing",false)
  go(i)
+ paint_pages()
 }
 priv fn show(url:u64) -> bool needs { Mac } {
  if url==0 || !safe_close() { return false }
- let d = auto(msg(alloc(c"PDFDocument"),c"initWithURL:",url))
  let name = msg(url,c"lastPathComponent")
- if d==0 || (!yes(d,c"isLocked") && msg(d,c"pageCount")==0) {
+ // The file goes to an engine of its own. The one that is open stays as it is until this one can be read.
+ let h = engine_take()
+ let secret:u64 = 0
+ let facts = engine_open(h,msg(url,c"path"),0)
+ let detail = join(name,ns(c" needs its password. Tern does not keep it."))
+ while word_of(facts,0)==4 {
+  let got = ask(ns(c"This PDF is locked"),detail,[row(.Unlock,c"Unlock",84), row(.Close,c"Cancel",83)],true)
+  secret=get(c"typed")
+  keep(c"typed",0)
+  if got!=84 { engine_back(h); return false }
+  facts=engine_open(h,msg(url,c"path"),secret)
+  detail=ns(c"That password did not open it. Check for capitals and try again.")
+ }
+ if word_of(facts,0)!=0 || word_of(facts,4)==0 {
+  engine_back(h)
   let _ = ask(ns(c"This file did not open"),join(name,ns(c" is not a PDF that Tern can read. Nothing else has changed.")),[row(.Check,c"OK",80)])
   return false
  }
- let detail = join(name,ns(c" needs its password. Tern does not keep it."))
- let locked = yes(d,c"isLocked")
- while yes(d,c"isLocked") {
-  let got = ask(ns(c"This PDF is locked"),detail,[row(.Unlock,c"Unlock",84), row(.Close,c"Cancel",83)],true)
-  if got!=84 { keep(c"typed",0); return false }
-  if !yes(d,c"unlockWithPassword:",get(c"typed")) { detail=ns(c"That password did not open it. Check for capitals and try again.") }
-  keep(c"typed",0)
- }
  leave_document()
- raise(c"unlocked",locked)
- // Notes draw themselves. PDFKit's own symbol covers the words underneath it.
- set(d,c"setDelegate:",ctl())
- let r = bounds_of(root())
- let first = pdf()==0
- if first {
-  let v = view(root(),c"TernPaper",r)
-  keep(c"reader",v)
-  set(v,c"setAutoScales:",0)
-  // Paper is always in daylight, and so are the form fields on it.
-  set(v,c"setAppearance:",msg(Mac.cls(c"NSAppearance"),c"appearanceNamed:",ns(c"NSAppearanceNameAqua")))
-  set_real(v,c"setMinScaleFactor:",0.1)
-  set_real(v,c"setMaxScaleFactor:",8.0)
-  listen(v,c"PDFViewScaleChangedNotification",c"changed:")
-  listen(v,c"PDFViewPageChangedNotification",c"changed:")
- }
+ if pdf()==0 { make_paper(bounds_of(root())) }
  set(pdf(),c"setHidden:",0)
- set(pdf(),c"setBackgroundColor:",hue(.Desk))
  chrome_drop()
  home_show(false)
  raise(c"laying",true)
- set(pdf(),c"setDocument:",d)
+ keep(c"doc",doc_make(h,facts,url,secret))
+ engine_hatch()
+ keep(c"scale",scalar(1.0))
  set(win(),c"setRepresentedURL:",url)
  set(win(),c"setTitle:",name)
  hide_proxy()
  chrome_make()
  raise(c"laying",false)
- let s = page_size(msg(d,c"pageAtIndex:",0))
+ let s = page_size(page_at(0))
  keep(c"fit",number(if s.x>s.y { 2 } else { 1 }))
  place(pdf(),box(0.0,0.0,0.0,0.0))
  reflow(true)
@@ -197,8 +203,6 @@ priv fn show(url:u64) -> bool needs { Mac } {
  go(0)
  set(win(),c"makeFirstResponder:",pdf())
  remember(url)
- // PDFView finishes its own layout on the next turn of the run loop and may move the page while it does.
- after(0.0,c"first:",d)
  forget(c"quiet:",0)
  after(0.6,c"quiet:",0)
  true
@@ -208,7 +212,6 @@ priv fn close_document() needs { Mac } {
  if !safe_close() { return }
  leave_document()
  chrome_drop()
- set(pdf(),c"setDocument:",0)
  set(pdf(),c"setHidden:",1)
  set(win(),c"setRepresentedURL:",0)
  set(win(),c"setTitle:",ns(c"Tern"))
@@ -220,9 +223,26 @@ priv fn pick() needs { Mac } {
  pdf_only(p)
  if msg(p,c"runModal")==1 { let _ = show(msg(p,c"URL")) }
 }
-priv fn write_copy(d:u64,url:u64) -> bool needs { Mac } {
- let data = msg(d,c"dataRepresentation")
- data!=0 && yes(data,c"writeToURL:atomically:",url,1)
+// The engine writes the file: every page as it is now, or only the one given. The original is only read.
+priv fn write_copy(only:u64,url:u64) -> bool needs { Mac } {
+ let b:Vec<u8> = []
+ put_word(mut b,SAVE.to_u64())
+ put_text(mut b,msg(url,c"path"))
+ let n = if only!=0 { 1 } else { pages() }
+ put_word(mut b,bit(only!=0))
+ put_word(mut b,n)
+ for i in 0..n {
+  let p = if only!=0 { only } else { page_at(i) }
+  put_word(mut b,source_of(p))
+  put_word(mut b,turn_of(p))
+  put_bytes(mut b,bytes_of(pinned(p,c"changes")))
+ }
+ let h = engine()
+ if !hold_wire(h,30.0) { return false }
+ let r = talk(h,b)
+ free_wire(h)
+ if r.is_empty() { let _ = revive(); return false }
+ word_of(r,0)==0
 }
 // Two paths can lead to one file, through a link or with other capitals. Only the disk knows.
 priv fn file_id(url:u64) -> u64 needs { Mac } {
@@ -235,7 +255,7 @@ priv fn save_copy(extract:bool) needs { Mac } {
  let p = msg(Mac.cls(c"NSSavePanel"),c"savePanel")
  pdf_only(p)
  let base = msg(msg(win(),c"title"),c"stringByDeletingPathExtension")
- let i = msg(doc(),c"indexForPage:",page())
+ let i = index_of(page())
  set(p,c"setNameFieldStringValue:",if extract { join(join(join(base,ns(c", page ")),decimal(i+1)),ns(c".pdf")) } else { join(base,ns(c" copy.pdf")) })
  if msg(p,c"runModal")!=1 { return }
  let url = msg(p,c"URL")
@@ -243,9 +263,7 @@ priv fn save_copy(extract:bool) needs { Mac } {
   tell_user(c"Choose another name",c"Tern saves a separate copy, so the file you opened stays exactly as it was.")
   return
  }
- let d = if extract { fresh(c"PDFDocument") } else { doc() }
- if extract { set(d,c"insertPage:atIndex:",auto(msg(page(),c"copy")),0) }
- if write_copy(d,url) {
+ if write_copy(if extract { page() } else { 0 },url) {
   if !extract { keep(c"saved",get(c"revision")); dirty() }
   toast_text(join(ns(c"Saved "),msg(url,c"lastPathComponent")),c"",0,.Check)
  } else { tell_user(c"The copy was not saved",c"That location could not be written to. Your changes are still here, so try another folder.") }

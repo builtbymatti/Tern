@@ -1,0 +1,150 @@
+namespace engine
+pub fn main() -> u8 fails { std.sys.IoError } {
+ provide { std.sys.Host, std.tasks.PoolTasks, Pix, Pane } {
+  let args = std.os.args()
+  if args.len()<2 { return 2 }
+  if args[0]=="serve" { return serve(args[1],arg_int(args,2,0).to_u64()) }
+  let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+  let code = work(args,map.view_of())
+  try { map.close()? } catch { std.os.Errno{..} => { return 2 } }
+  code
+ }
+}
+fn work(args:Vec<str>,d:[u8]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Pix } {
+ let t = std.perf.now_ns()
+ let pass = if args.len()>2 && args[2]!="-" { args[2].clone() } else { "" }
+ let f = open_file(d,pass) catch { Trouble.NotPdf => { say("not a pdf"); return 3 }, Trouble.Locked => { say("locked"); return 4 }, Trouble.Broken => { say("broken"); return 5 } }
+ let k = Keep.new()
+ let s = sheets_of(f,mut k)
+ let us = (std.perf.now_ns()-t)/1000
+ let verb = args[0]
+ if verb=="jpeg" { say(jpeg_probe(d)); return 0 }
+ if verb=="info" {
+  let first = if s.is_empty() { "" } else { let (w,h) = size_of(s[0]); "${w.to_i64()}x${h.to_i64()}" }
+  say("${s.len()} pages, $first, ${f.spots.len()} objects, mended ${f.mended}, locked ${f.lock.on}, $us us")
+  return 0
+ }
+ if verb=="obj" {
+  // obj file - number [x] : an object, and with x what its stream holds; number 0 is the trailer
+  let n = arg_int(args,3,0).to_u32()
+  let o = if n==0 { Obj.Dict(f.trailer.clone()) } else { load(f,mut k,n) }
+  if args.len()>4 { let l = f.unpack(mut k,o); try { std.sys.Stdio.write_out(l.b)? } catch { std.sys.IoError{..} => { return 7 } } } else { say(written(o,0)) }
+  return 0
+ }
+ if verb=="page" { let n = arg_int(args,3,1).to_u64(); if n==0 || n>s.len() { return 6 }; say("${s[n-1].n}"); say(written(load(f,mut k,s[n-1].n),0)); return 0 }
+ let w = World.new()
+ w.hidden=hidden_layers(f,mut k)
+ if verb=="draw" || verb=="time" || verb=="look" {
+  // draw file.pdf - password page scale out.raw
+  let n = arg_int(args,3,1).to_u64()
+  let scale = arg_num(args,4,1.0)
+  if n==0 || n>s.len() { return 6 }
+  let sh = s[n-1]
+  let t0 = std.perf.now_ns()
+  let tape = tape_of(f,mut k,mut w,sh)
+  let t1 = std.perf.now_ns()
+  if verb=="look" { look_at(f,mut k,w); fonts_at(w); return 0 }
+  let (pw,ph) = size_of(sh)
+  let wide = std.f64.max(std.f64.ceil(pw*scale-0.001),1.0).to_u64()
+  let high = std.f64.max(std.f64.ceil(ph*scale-0.001),1.0).to_u64()
+  let m = onto(sh,scale)
+  let out = Vec.filled<u32>(wide*high,0)
+  let rounds:u64 = if verb=="time" { 20 } else { 1 }
+  let casts = prepare(f,w.album,tape,m,wide,high)
+  let t2 = std.perf.now_ns()
+  for _ in 0..rounds { render(w,casts,tape,m,wide,mut out.view_of_mut(),0xffffffff) }
+  let t3 = std.perf.now_ns()
+  say("page $n ${wide}x$high ops ${tape.ops.len()} letters ${tape.letters.len()} open $us us, tape ${(t1-t0)/1000} us, pictures ${(t2-t1)/1000} us, draw ${(t3-t2)/1000/rounds} us")
+  if args.len()>5 {
+   let b:Vec<u8> = Vec.with_capacity_u8(out.len()*4+16)
+   for v in [wide.to_u32(),high.to_u32()] { for i in 0u32..4 { b.push((v>>(i*8)&255).to_u8()) } }
+   for v in out { b.push((v&255).to_u8()); b.push((v>>8&255).to_u8()); b.push((v>>16&255).to_u8()); b.push((v>>24).to_u8()) }
+   try { std.sys.Fs.write(args[5],b)? } catch { std.sys.IoError{..} => { say("cannot write"); return 7 } }
+  }
+  return 0
+ }
+ if verb=="soak" {
+  // Every page, or the first so many, small: does it hold.
+  let most = arg_int(args,3,20).to_u64()
+  let scale = arg_num(args,4,0.5)
+  let ops:u64 = 0
+  for i in 0..std.num.min(s.len(),most) {
+   let sh = s[i]
+   let tape = tape_of(f,mut k,mut w,sh)
+   ops+=tape.ops.len()
+   let (pw,ph) = size_of(sh)
+   let z = std.f64.min(scale,2000.0/std.f64.max(pw,ph))
+   let wide = std.f64.max(std.f64.ceil(pw*z-0.001),1.0).to_u64()
+   let high = std.f64.max(std.f64.ceil(ph*z-0.001),1.0).to_u64()
+   let m = onto(sh,z)
+   let out = Vec.filled<u32>(wide*high,0)
+   let casts = prepare(f,w.album,tape,m,wide,high)
+   render(w,casts,tape,m,wide,mut out.view_of_mut(),0xffffffff)
+  }
+  say("${std.num.min(s.len(),most)} of ${s.len()} pages, $ops ops, ${(std.perf.now_ns()-t)/1000} us")
+  return 0
+ }
+ if verb=="text" {
+  let n = arg_int(args,3,1).to_u64()
+  if n==0 || n>s.len() { return 6 }
+  let tape = tape_of(f,mut k,mut w,s[n-1])
+  let r = read_page(tape)
+  let o = std.bytes.Bytes.new()
+  let q:u64 = 0
+  while q<r.units.len() { let u = r.units[q].to_u32(); if u>=0xd800 && u<0xdc00 && q+1<r.units.len() { q+=1; u=0x10000+((u&0x3ff)<<10)+(r.units[q].to_u32()&0x3ff) }; q+=1; if u<0xd800 || u>0xdfff { push_char(mut o,u) } }
+  try { std.sys.Stdio.write_out(o.view_of())? } catch { std.sys.IoError{..} => { return 7 } }
+  return 0
+ }
+ if verb=="marks" {
+  let n = arg_int(args,3,1).to_u64()
+  if n==0 || n>s.len() { return 6 }
+  for m in marks_of(f,mut k,homes_of(s),s[n-1]) { say("${m.spot} kind ${m.kind} rgb ${m.rgb} box ${m.box.x0} ${m.box.y0} ${m.box.x1} ${m.box.y1} quads ${m.boxes.len()} page ${m.page} y ${m.y} words ${latin(m.words)} way ${latin(m.way)}") }
+  return 0
+ }
+ if verb=="copy" {
+  // copy file.pdf - out.pdf [alone] pages... : every page named, in that order
+  let leaves:Vec<Leaf> = []
+  let alone = args.len()>4 && args[4]=="alone"
+  for i in 4..args.len() { if args[i]!="alone" { let n = arg_int(args,i,1).to_u64(); if n>0 && n<=s.len() { leaves.push(Leaf{from:(n-1).to_u32(),turn:s[n-1].turn,changes:[]}) } } }
+  if leaves.is_empty() { for i in 0..s.len() { leaves.push(Leaf{from:i.to_u32(),turn:s[i].turn,changes:[]}) } }
+  let b = save(f,mut k,s,leaves,alone,"copy")
+  try { std.sys.Fs.write_atomic(args[3],b)? } catch { std.sys.IoError{..} => { return 7 } }
+  return 0
+ }
+ 2
+}
+fn arg_int(args:Vec<str>,i:u64,d:i64) -> i64 { if i<args.len() { arg_num(args,i,d.to_f64()).to_i64() } else { d } }
+fn arg_num(args:Vec<str>,i:u64,d:f64) -> f64 { if i<args.len() { let j:u64 = 0; read_num(args[i],mut j) } else { d } }
+fn say(s:str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+fn jpeg_probe(d:[u8]) -> str {
+ let out:Vec<u8> = []
+ for i in 0..d.len()-3 { if d[i]==0xff && d[i+1]==0xd8 && d[i+2]==0xff { let r = d[i..]
+   return try { let (w,h) = image.decode_jpeg_into(r,image.Caps{max_pixels:400_000_000},image.JpegOptions{scale:4},mut out)?; "$w $h" } catch { image.Error.Malformed => "malformed", image.Error.Unsupported => "unsupported", image.Error.PixelLimit{w,h} => "limit $w $h" } } }
+ "none"
+}
+fn look_at(f:File,mut k:Keep,w:World) needs { std.sys.Stdio } {
+ for i in 0..w.album.pics.len() { let p = w.album.pics[i]; let l = if p.own.is_empty() { f.unpack(mut k,p.o) } else { f.strip(mut k,dict_of(p.o.clone()),p.own.clone()) }; let (a,b,c,e) = jpeg_parts(l.b); say("pic $i ${p.w}x${p.h} bits ${p.bits} parts ${parts_of(p.space)} veil ${p.veil} stencil ${p.stencil} dec ${p.dec.len()} left ${l.left} bytes ${l.b.len()} jpeg $a $b $c $e") }
+}
+fn fonts_at(w:World) needs { std.sys.Stdio } {
+ for i in 1..w.shelf.fonts.len() {
+  let f = w.shelf.fonts[i]
+  let s = ""
+  for x in f.prog.subs { s="$s ${x.plat}.${x.enc}:${x.form}" }
+  let g = ""
+  for c in 32u64..256 { if g.len()<160 { if f.kind==0 { if c<f.wide.len() && f.wide[c]>0.0 { g="$g $c:${f.gids[c]}:${f.words[c]}" } } } }
+  let u = ""
+  for x in f.uni { if u.len()<80 { u="$u ${x.lo}-${x.hi}:${x.u}" } }
+  say("font $i kind ${f.kind} ${f.name} prog ${f.prog.kind} count ${f.prog.count} chars ${f.prog.chars.len()} cid ${f.prog.cid} lent ${f.lent} forms ${f.forms.len()} pts ${f.pts.len()} c2g ${f.c2g.len()} by_cid ${f.by_cid.len()} runs ${f.cmap.runs.len()} plain ${f.cmap.plain} subs$s codes$g uni$u")
+ }
+}
+fn written(o:Obj,deep:u64) -> str {
+ if deep>12 { return "..." }
+ match o {
+  .Null => "null", .Flag(b) => "$b", .Num(v) => { if v==v.floor() { "${v.to_i64()}" } else { "$v" } }, .Name(n) => "/$n",
+  .Text(b) => { let s = ""; for c in b { if s.len()<200 { s=if c>=32 && c<127 { "$s${latin([c])}" } else { "$s\\${c.to_u32()}" } } }; "($s)" },
+  .List(l) => { let s = ""; for x in l { if s.len()<3000 { s="$s${written(x,deep+1)} " } }; "[$s]" },
+  .Dict(d) => written_dict(d,deep), .Stream{d,..} => "${written_dict(d,deep)} stream",
+  .Ref{n,g} => "$n $g R", .Word(_) => "word", .End => "end",
+ }
+}
+fn written_dict(d:Dict,deep:u64) -> str { let s = ""; for i in 1..d.keys.len() { s="$s/${d.keys[i]} ${written(d.vals[i],deep+1)} " }; "<<$s>>" }

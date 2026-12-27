@@ -1,0 +1,413 @@
+namespace engine
+// Where things are in a file, and how to get at them. The file itself is never changed.
+@derive(Copy)
+struct Spot { kind:u8, at:u64, gen:u32 }
+const FREE:Spot = Spot{kind:0,at:0,gen:0}
+struct File { d:[u8], spots:Vec<Spot>, trailer:Dict, lock:Lock, mended:bool, start:u64, rights:u32 }
+// What is worth keeping between two looks into the file. Every thread that reads has its own.
+struct Pack { data:Vec<u8>, nums:Vec<u32>, offs:Vec<u64> }
+struct Keep { packs:Map<u32,Pack>, weight:u64, deep:u64, fonts:Map<u32,u32> }
+fn Keep.new() -> Keep { Keep{packs:Map.new(),weight:0,deep:0,fonts:Map.new()} }
+enum Trouble { NotPdf, Locked, Broken }
+// "12 0 obj" at this place, and where the object itself begins.
+fn head_at(d:[u8],at0:u64,mut i:u64) -> Option<(u32,u32)> {
+ i=at0
+ if i>=d.len() { return .None }
+ skip_space(d,mut i)
+ if !is_digit(at(d,i)) { return .None }
+ let n = read_num(d,mut i)
+ skip_space(d,mut i)
+ if !is_digit(at(d,i)) { return .None }
+ let g = read_num(d,mut i)
+ skip_space(d,mut i)
+ if !has(d,i,"obj") || n>4.0e9 || g>4.0e9 { return .None }
+ i+=3
+ .Some((n.to_u32(),g.to_u32()))
+}
+fn object_at(d:[u8],mut i:u64,num:u32,gen:u32) -> Obj {
+ let o = read_obj(d,mut i)
+ if o is .Dict(dict) {
+  let j = i
+  skip_space(d,mut j)
+  if has(d,j,"stream") {
+   j+=6
+   if at(d,j)==13 { j+=1; if at(d,j)==10 { j+=1 } } else if at(d,j)==10 { j+=1 } else if at(d,j)==32 { while at(d,j)==32 { j+=1 }; if at(d,j)==13 { j+=1 }; if at(d,j)==10 { j+=1 } }
+   let len = if dict.raw("Length") is .Num(v) { if v>0.0 { v.to_u64() } else { 0 } } else { std.u64.MAX }
+   return .Stream{d:dict.clone(),from:std.num.min(j,d.len()),len:len,num:num,gen:gen}
+  }
+ }
+ o
+}
+fn ends_there(d:[u8],e:u64) -> bool {
+ if e>d.len() { return false }
+ let i = e
+ while i<d.len() && is_space(d[i]) && i<e+4 { i+=1 }
+ has(d,i,"endstream") || has(d,i,"endobj")
+}
+fn stream_end(d:[u8],from:u64) -> u64 {
+ let e = find(d,from,d.len(),"endstream")
+ if e>=d.len() { e=find(d,from,d.len(),"endobj") }
+ if e>from && at(d,e-1)==10 { e-=1 }
+ if e>from && at(d,e-1)==13 { e-=1 }
+ e
+}
+fn opened(l:Lock,move o:Obj,num:u32,gen:u32) -> Obj {
+ match o {
+  .Text(b) => .Text(unlocked(l,l.text,b,num,gen)),
+  .List(items) => { let out:Vec<Obj> = []; for x in items { out.push(opened(l,x.clone(),num,gen)) }; .List(move out) },
+  .Dict(d) => .Dict(opened_dict(l,d,num,gen)),
+  .Stream{d,from,len,num:n,gen:g} => .Stream{d:opened_dict(l,d,num,gen),from:from,len:len,num:n,gen:g},
+  _ => o.clone(),
+ }
+}
+fn opened_dict(l:Lock,d:Dict,num:u32,gen:u32) -> Dict {
+ let out = Dict.new()
+ for i in 1..d.keys.len() { out.keys.push(d.keys[i].clone()); out.vals.push(opened(l,d.vals[i].clone(),num,gen)) }
+ out
+}
+fn load(f:File,mut k:Keep,n:u32) -> Obj {
+ let i = n.to_u64()
+ if n==0 || i>=f.spots.len() || k.deep>40 { return .Null }
+ let s = f.spots[i]
+ if s.kind==1 {
+  let p:u64 = 0
+  let .Some((num,gen)) = head_at(f.d,s.at,mut p) else { return .Null }
+  if num!=n { return .Null }
+  let o = object_at(f.d,mut p,num,gen)
+  if o is .Word(_) || o is .End { return .Null }
+  // Strings inside a cross reference stream and the lock itself are never locked.
+  if f.lock.on && !(f.lock.text is .Plain) && n!=ref_of(f.trailer.raw("Encrypt")) { return opened(f.lock,move o,num,gen) }
+  return o
+ }
+ if s.kind==2 {
+  let home = s.at.to_u32()
+  if home==n { return .Null }
+  if !k.packs.contains(home) {
+   if s.at>=f.spots.len() || f.spots[s.at].kind!=1 { return .Null }
+   k.deep+=1
+   let o = load(f,mut k,home)
+   let pack = pack_of(f,mut k,o)
+   k.deep-=1
+   if k.weight>96_000_000 { k.packs=Map.new(); k.weight=0 }
+   k.weight+=pack.data.len()
+   k.packs.insert(home,move pack)
+  }
+  let .Some(p) = k.packs.get_view(home) else { return .Null }
+  let at0 = if s.gen.to_u64()<p.nums.len() && p.nums[s.gen.to_u64()]==n { p.offs[s.gen.to_u64()] } else { let w = std.u64.MAX; for j in 0..p.nums.len() { if p.nums[j]==n { w=p.offs[j] } }; w }
+  if at0>=p.data.len() { return .Null }
+  let o = read_obj(p.data,mut at0)
+  if o is .Word(_) || o is .End { return .Null }
+  return o
+ }
+ .Null
+}
+fn pack_of(f:File,mut k:Keep,o:Obj) -> Pack {
+ let p = Pack{data:[],nums:[],offs:[]}
+ let .Stream{d,..} = o else { return p }
+ let first = f.count(mut k,d,"First")
+ let n = f.count(mut k,d,"N")
+ p.data=f.data(mut k,o)
+ let i:u64 = 0
+ for _ in 0..std.num.min(n,p.data.len()) {
+  skip_space(p.data,mut i)
+  if !is_digit(at(p.data,i)) { break }
+  let a = read_num(p.data,mut i)
+  skip_space(p.data,mut i)
+  let b = read_num(p.data,mut i)
+  p.nums.push(a.to_u32())
+  p.offs.push(first+b.to_u64())
+ }
+ p
+}
+// An object with references followed.
+fn File.real(f:File,mut k:Keep,o:Obj) -> Obj {
+ let .Ref{n,..} = o else { return o.clone() }
+ let x = load(f,mut k,n)
+ for _ in 0u64..8 { if x is .Ref{n:m,..} { x=load(f,mut k,m) } else { return x } }
+ .Null
+}
+fn File.val(f:File,mut k:Keep,d:Dict,key:str) -> Obj { f.real(mut k,d.raw(key)) }
+fn File.val2(f:File,mut k:Keep,d:Dict,a:str,b:str) -> Obj { if d.has(a) { f.val(mut k,d,a) } else { f.val(mut k,d,b) } }
+fn File.dict(f:File,mut k:Keep,d:Dict,key:str) -> Dict { dict_of(f.val(mut k,d,key)) }
+fn dict_of(move o:Obj) -> Dict { match o { .Dict(d) => d.clone(), .Stream{d,..} => d.clone(), _ => Dict.new() } }
+fn File.num(f:File,mut k:Keep,d:Dict,key:str,or:f64) -> f64 { if d.raw(key) is .Num(v) { v } else { num_of(f.val(mut k,d,key),or) } }
+fn File.int(f:File,mut k:Keep,d:Dict,key:str,or:i64) -> i64 { let v = f.num(mut k,d,key,or.to_f64()); if v>9.0e15 || v< -9.0e15 || v!=v { or } else { v.to_i64() } }
+fn File.count(f:File,mut k:Keep,d:Dict,key:str) -> u64 { let v = f.num(mut k,d,key,0.0); if v>0.0 && v<9.0e15 { v.to_u64() } else { 0 } }
+fn File.name(f:File,mut k:Keep,d:Dict,key:str) -> str { name_of(f.val(mut k,d,key)) }
+fn File.list(f:File,mut k:Keep,d:Dict,key:str) -> Vec<Obj> { let o = f.val(mut k,d,key); f.items(mut k,o) }
+fn File.items(f:File,mut k:Keep,o:Obj) -> Vec<Obj> { let out:Vec<Obj> = []; if o is .List(l) { for x in l { out.push(f.real(mut k,x)) } }; out }
+fn File.nums(f:File,mut k:Keep,d:Dict,key:str) -> Vec<f64> { numbers(f.list(mut k,d,key)) }
+fn numbers(l:Vec<Obj>) -> Vec<f64> { let out:Vec<f64> = []; for x in l { out.push(num_of(x)) }; out }
+// The bytes of a stream exactly as they lie in the file.
+fn File.raw_of(f:File,mut k:Keep,o:Obj) -> [u8] from { f } {
+ let .Stream{d,from,len,..} = o else { return cut(f.d,0,0) }
+ let n = if len==std.u64.MAX { f.count(mut k,d,"Length") } else { len }
+ if n>f.d.len() || !ends_there(f.d,from+n) { n=stream_end(f.d,from)-from }
+ cut(f.d,from,n)
+}
+// The packed bytes of a stream, unlocked.
+fn File.packed(f:File,mut k:Keep,o:Obj) -> Vec<u8> {
+ let .Stream{d,num,gen,..} = o else { return [] }
+ let raw = f.raw_of(mut k,o)
+ if !f.lock.on || num==0 || is_name(d.raw("Type"),"XRef") || (!f.lock.meta && is_name(d.raw("Type"),"Metadata")) { return raw.to_vec() }
+ unlocked(f.lock,f.lock.stream,raw,num,gen)
+}
+// A stream as far as general filters go: the bytes, and the picture filter that is left, if there is one.
+struct Load { b:Vec<u8>, left:str, how:Dict }
+fn File.unpack(f:File,mut k:Keep,o:Obj) -> Load {
+ let .Stream{d,..} = o else { return Load{b:[],left:"",how:Dict.new()} }
+ let b = f.packed(mut k,o)
+ f.strip(mut k,d,move b)
+}
+fn File.strip(f:File,mut k:Keep,d:Dict,move b0:Vec<u8>) -> Load {
+ let b = move b0
+ let filters:Vec<str> = []
+ let hows:Vec<Dict> = []
+ let fl = f.val2(mut k,d,"Filter","F")
+ let dp = f.val2(mut k,d,"DecodeParms","DP")
+ if fl is .Name(s) { filters.push(s.clone()); hows.push(if dp is .List(l) { if l.is_empty() { Dict.new() } else { dict_of(f.real(mut k,l[0])) } } else { dict_of(move dp) }) }
+ else if fl is .List(l) {
+  for x in l { filters.push(name_of(f.real(mut k,x))) }
+  let ps = if dp is .List(_) { f.items(mut k,dp) } else if dp is .Dict(_) { let one:Vec<Obj> = [move dp]; one } else { [] }
+  for i in 0..filters.len() { hows.push(if i<ps.len() { dict_of(ps[i].clone()) } else { Dict.new() }) }
+ }
+ for i in 0..filters.len() {
+  let s = filters[i].clone()
+  let h = hows[i].clone()
+  if s=="FlateDecode" || s=="Fl" || s=="LZWDecode" || s=="LZW" {
+   b=if s=="FlateDecode" || s=="Fl" { unpack_flate(b) } else { unpack_lzw(b,f.int(mut k,h,"EarlyChange",1)!=0) }
+   let kind = f.count(mut k,h,"Predictor")
+   if kind>1 { b=unpredict(move b,kind,natural(f.int(mut k,h,"Colors",1)),natural(f.int(mut k,h,"BitsPerComponent",8)),natural(f.int(mut k,h,"Columns",1))) }
+  } else if s=="ASCII85Decode" || s=="A85" { b=unpack_85(b) }
+  else if s=="ASCIIHexDecode" || s=="AHx" { let j:u64 = 0; b=read_hex(b,mut j) }
+  else if s=="RunLengthDecode" || s=="RL" { b=unpack_run(b) }
+  else if s=="Crypt" {}
+  else if s=="CCITTFaxDecode" || s=="CCF" {
+   let how = Fax{k:f.int(mut k,h,"K",0),eol:false,align:f.val(mut k,h,"EncodedByteAlign") is .Flag(true),cols:natural(f.int(mut k,h,"Columns",1728)),rows:natural(f.int(mut k,h,"Rows",0)),block:true,black1:f.val(mut k,h,"BlackIs1") is .Flag(true)}
+   if how.rows==0 { how.rows=natural(num_of(f.val2(mut k,d,"Height","H")).to_i64()) }
+   let (o,_,_) = unfax(b,how)
+   // Rows that never came are white.
+   let row = (how.cols+7)/8
+   b=move o
+   if how.rows<100_000 { b.resize_u8(std.num.max(b.len(),row*how.rows),0) }
+   if !how.black1 { for z in 0..b.len() { b[z]=b[z]^255 } }
+  }
+  else if s=="JBIG2Decode" {
+   let g2 = f.val(mut k,h,"JBIG2Globals")
+   let shared = if g2 is .Stream{..} { f.data(mut k,g2) } else { [] }
+   b=unjbig(b,shared,std.num.min(natural(num_of(f.val2(mut k,d,"Width","W")).to_i64()),200_000),std.num.min(natural(num_of(f.val2(mut k,d,"Height","H")).to_i64()),200_000))
+  }
+  else { return Load{b:move b,left:move s,how:move h} }
+ }
+ Load{b:move b,left:"",how:Dict.new()}
+}
+fn File.data(f:File,mut k:Keep,o:Obj) -> Vec<u8> { let l = f.unpack(mut k,o); l.b }
+fn set_spot(mut v:Vec<Spot>,n:u64,s:Spot,force:bool) {
+ if n>12_000_000 { return }
+ while v.len()<=n { v.push(Spot{kind:9,at:0,gen:0}) }
+ if force || v[n].kind==9 { v[n]=s }
+}
+// Follow the chain of tables from the newest to the oldest. What is newer wins.
+fn read_tables(d:[u8],start:u64,mut spots:Vec<Spot>,mut trailer:Dict) -> bool {
+ let next = start
+ let seen:Vec<u64> = []
+ let side:u64 = 0
+ while !seen.contains(next) && seen.len()<4096 {
+  seen.push(next)
+  let i = next
+  skip_space(d,mut i)
+  let dict = Dict.new()
+  if has(d,i,"xref") {
+   i+=4
+   while true {
+    skip_space(d,mut i)
+    if !is_digit(at(d,i)) { break }
+    let first = read_num(d,mut i).to_u64()
+    skip_space(d,mut i)
+    let n = read_num(d,mut i).to_u64()
+    for j in 0..n {
+     skip_space(d,mut i)
+     if !is_digit(at(d,i)) { break }
+     let a = read_num(d,mut i).to_u64()
+     skip_space(d,mut i)
+     let g = read_num(d,mut i)
+     skip_space(d,mut i)
+     let c = at(d,i)
+     if c=='n' || c=='f' { i+=1 } else { return false }
+     set_spot(mut spots,first+j,Spot{kind:if c=='n' && a>0 { 1 } else { 0 },at:a,gen:std.f64.min(g,4.0e9).to_u32()},false)
+    }
+   }
+   if !has(d,i,"trailer") { return false }
+   i+=7
+   if read_obj(d,mut i) is .Dict(t) { dict=t.clone() } else { return false }
+   side=count_of(dict.raw("XRefStm"))
+   if side>0 { let _ = read_stream_table(d,side,mut spots) }
+  } else {
+   let .Some(t) = read_stream_table(d,next,mut spots) else { return seen.len()>1 }
+   dict=move t
+  }
+  for j in 1..dict.keys.len() { if !trailer.has(dict.keys[j]) { trailer.put(dict.keys[j],dict.vals[j].clone()) } }
+  if !is_num(dict.raw("Prev")) { return true }
+  next=count_of(dict.raw("Prev"))
+ }
+ true
+}
+// What the author allows, as the bits of the standard. Whoever knows the owner's password may do everything.
+const ALL_RIGHTS:u32 = 0xffffffff
+fn bare(d:[u8]) -> File { File{d:d,spots:[],trailer:Dict.new(),lock:no_lock(),mended:false,start:0,rights:ALL_RIGHTS} }
+fn read_stream_table(d:[u8],from:u64,mut spots:Vec<Spot>) -> Option<Dict> {
+ let i:u64 = 0
+ let .Some((num,gen)) = head_at(d,from,mut i) else { return .None }
+ let o = object_at(d,mut i,num,gen)
+ let .Stream{d:t,..} = o else { return .None }
+ if !(t.raw("W") is .List(_)) { return .None }
+ let f = bare(d)
+ let k = Keep.new()
+ let w = f.nums(mut k,t,"W")
+ if w.len()<3 || w[0]<0.0 || w[1]<0.0 || w[2]<0.0 || w[0]>8.0 || w[1]>8.0 || w[2]>8.0 { return .None }
+ let a = w[0].to_u64()
+ let b = w[1].to_u64()
+ let c = w[2].to_u64()
+ let row = a+b+c
+ if row==0 { return .None }
+ let data = f.data(mut k,o)
+ let index = f.nums(mut k,t,"Index")
+ if index.len()<2 { index=[0.0,num_of(t.raw("Size"))] }
+ let p:u64 = 0
+ let j:u64 = 0
+ while j+1<index.len() {
+  let first = std.f64.clamp(index[j],0.0,1.0e9).to_u64()
+  let n = std.f64.clamp(index[j+1],0.0,1.0e9).to_u64()
+  for x in 0..n {
+   if p+row>data.len() { break }
+   let kind:u64 = if a==0 { 1 } else { big(data,p,a) }
+   let u = big(data,p+a,b)
+   let v = big(data,p+a+b,c)
+   p+=row
+   set_spot(mut spots,first+x,Spot{kind:if kind==1 { 1 } else if kind==2 { 2 } else { 0 },at:u,gen:(v&0xffffffff).to_u32()},false)
+  }
+  j+=2
+ }
+ .Some(t.clone())
+}
+fn big(d:[u8],i:u64,n:u64) -> u64 { let v:u64 = 0; for k in 0..n { v=(v&0xffffffffffffff)<<8|at(d,i+k).to_u64() }; v }
+// The table is gone or lies: walk the whole file and write down every object there is.
+fn mend(d:[u8],mut f:File) {
+ f.spots=[]
+ let t = Dict.new()
+ let packs:Vec<u32> = []
+ let i:u64 = 0
+ while i<d.len() {
+  let hit = find(d,i,d.len(),"obj")
+  let tr = find(d,i,std.num.min(hit,d.len()),"trailer")
+  if tr<d.len() && tr<hit {
+   let j = tr+7
+   if read_obj(d,mut j) is .Dict(x) { for n in 1..x.keys.len() { if !(x.vals[n] is .Null) { t.put(x.keys[n],x.vals[n].clone()) } } }
+   i=tr+7
+   continue
+  }
+  if hit>=d.len() { break }
+  i=hit+3
+  if hit>=3 && has(d,hit-3,"endobj") { continue }
+  // Backwards over the generation and the number.
+  let j = hit
+  while j>0 && is_space(d[j-1]) { j-=1 }
+  let e1 = j
+  while j>0 && is_digit(d[j-1]) { j-=1 }
+  if j==e1 || j==0 || !is_space(d[j-1]) { continue }
+  while j>0 && is_space(d[j-1]) { j-=1 }
+  let e2 = j
+  while j>0 && is_digit(d[j-1]) && e2-j<10 { j-=1 }
+  if j==e2 { continue }
+  let p:u64 = 0
+  let .Some((n,g)) = head_at(d,j,mut p) else { continue }
+  set_spot(mut f.spots,n.to_u64(),Spot{kind:1,at:j,gen:g},true)
+  let q = p
+  let o = object_at(d,mut q,n,g)
+  if o is .Stream{d:x,from,len,..} {
+   if is_name(x.raw("Type"),"ObjStm") { packs.push(n) }
+   if is_name(x.raw("Type"),"XRef") { for m in 1..x.keys.len() { if !t.has(x.keys[m]) { t.put(x.keys[m],x.vals[m].clone()) } } }
+   i=if len<d.len() && ends_there(d,from+len) { from+len } else { stream_end(d,from) }
+  } else if o is .Dict(x) {
+   if is_name(x.raw("Type"),"Catalog") && !t.has("Root") { t.put("Root",.Ref{n:n,g:g}) }
+   i=std.num.max(i,std.num.min(q,d.len()))
+  }
+ }
+ f.trailer=move t
+ f.mended=true
+ lock_up(mut f,"")
+ let k = Keep.new()
+ for n in packs {
+  let o = load(f,mut k,n)
+  let p = pack_of(f,mut k,o)
+  for j in 0..p.nums.len() { set_spot(mut f.spots,p.nums[j].to_u64(),Spot{kind:2,at:n.to_u64(),gen:j.to_u32()},false) }
+ }
+ // No trailer said where the catalog is: look for it.
+ if !(f.val(mut k,f.trailer,"Root") is .Dict(_)) {
+  for n in 1..f.spots.len() { if load(f,mut k,n.to_u32()) is .Dict(x) { if is_name(x.raw("Type"),"Catalog") { f.trailer.put("Root",.Ref{n:n.to_u32(),g:0}) } } }
+ }
+}
+// Read the lock and try a password. True when the file can be read.
+fn lock_up(mut f:File,pass:[u8]) -> bool {
+ let k = Keep.new()
+ f.lock=no_lock()
+ let e = f.dict(mut k,f.trailer,"Encrypt")
+ if e.keys.len()<2 { return true }
+ let v = f.count(mut k,e,"V")
+ let r = f.count(mut k,e,"R")
+ let id = f.list(mut k,f.trailer,"ID")
+ let len = std.num.clamp(natural(f.int(mut k,e,"Length",40)),40,256)/8
+ let l = Lock{on:true,key:[],text:.Rc4,stream:.Rc4,five:v>=5,meta:!(f.val(mut k,e,"EncryptMetadata") is .Flag(false))}
+ if v>=4 {
+  let cf = f.dict(mut k,e,"CF")
+  let a = f.name(mut k,e,"StmF")
+  let b = f.name(mut k,e,"StrF")
+  l.stream=cipher(f,mut k,cf,a,mut len)
+  l.text=cipher(f,mut k,cf,b,mut len)
+ } else if v==1 { len=5 }
+ if v>=5 { len=32 }
+ let p = f.int(mut k,e,"P",0)
+ let t = Terms{r:r,v:v,len:std.num.min(len,if v>=5 { 32 } else { 16 }),o:text_bytes(f.val(mut k,e,"O")),u:text_bytes(f.val(mut k,e,"U")),oe:text_bytes(f.val(mut k,e,"OE")),ue:text_bytes(f.val(mut k,e,"UE")),p:(p&0xffffffff).to_u32(),id:if id.is_empty() { [] } else { text_bytes(id[0]) },meta:l.meta}
+ let .Some((key,owner)) = unlock(t,pass) else { f.lock=move l; return false }
+ f.rights=if owner { ALL_RIGHTS } else { t.p }
+ l.key=key.clone()
+ f.lock=move l
+ true
+}
+fn cipher(f:File,mut k:Keep,cf:Dict,name:str,mut len:u64) -> Cipher {
+ if name=="" || name=="Identity" { return .Plain }
+ let c = f.dict(mut k,cf,name)
+ let m = f.name(mut k,c,"CFM")
+ let n = f.count(mut k,c,"Length")
+ if m=="AESV2" { len=16; .Aes } else if m=="AESV3" { len=32; .Aes } else if m=="V2" { if n>=5 && n<=16 { len=n } else if n>=40 && n<=128 { len=n/8 }; .Rc4 } else { .Plain }
+}
+fn tables_hold(f:File) -> bool {
+ // Sixty-four entries, spread over the table. One that points elsewhere, and none is believed.
+ let step = f.spots.len()/64+1
+ let i:u64 = 1
+ while i<f.spots.len() {
+  if f.spots[i].kind==1 { let p:u64 = 0; let h = head_at(f.d,f.spots[i].at,mut p); if h is .Some((n,_)) { if n.to_u64()!=i { return false } } else { return false } }
+  i+=step
+ }
+ true
+}
+fn open_file(d:[u8],pass:[u8]) -> File fails { Trouble } {
+ let f = bare(d)
+ let s = find_last(d,"startxref",d.len())
+ let good = false
+ if s<d.len() {
+  let i = s+9
+  skip_space(d,mut i)
+  let at0 = read_num(d,mut i)
+  f.start=if at0>0.0 && at0<d.len().to_f64() { at0.to_u64() } else { 0 }
+  if f.start>0 { good=read_tables(d,f.start,mut f.spots,mut f.trailer) && f.trailer.has("Root") && tables_hold(f) }
+ }
+ if good && !lock_up(mut f,pass) { fail .Locked }
+ if good { let k = Keep.new(); let root = f.dict(mut k,f.trailer,"Root"); good=f.dict(mut k,root,"Pages").keys.len()>1 }
+ if !good {
+  if find(d,0,d.len(),"obj")>=d.len() { fail .NotPdf }
+  mend(d,mut f)
+  if !lock_up(mut f,pass) { fail .Locked }
+ }
+ f
+}

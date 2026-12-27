@@ -1,0 +1,558 @@
+namespace engine
+// JBIG2 pictures (ITU-T T.88): scans in two colours that share their letters. One byte a pixel while working, 1 is black.
+fn signed32(v:u64) -> i64 { let x = v.to_i64(); if x>=2147483648 { x-4294967296 } else { x } }
+struct Bmp { w:u64, h:u64, d:Vec<u8> }
+fn bmp(w:u64,h:u64,v:u8) -> Bmp { if w==0 || h==0 || w>200_000 || h>200_000 || w*h>400_000_000 { Bmp{w:0,h:0,d:[]} } else { Bmp{w:w,h:h,d:Vec.filled<u8>(w*h,v)} } }
+@inline fn dot(b:Bmp,x:i64,y:i64) -> u32 { if x<0 || y<0 || x>=b.w.to_i64() || y>=b.h.to_i64() { 0 } else { b.d[y.to_u64()*b.w+x.to_u64()].to_u32() } }
+fn lay_on(mut a:Bmp,b:Bmp,x:i64,y:i64,op:u32) {
+ let w = a.w.to_i64()
+ let h = a.h.to_i64()
+ let x0 = std.num.max(0,0-x)
+ let x1 = std.num.min(b.w.to_i64(),w-x)
+ for j in std.num.max(0,0-y)..std.num.max(std.num.min(b.h.to_i64(),h-y),std.num.max(0,0-y)) {
+  let i = x0
+  let s = j*b.w.to_i64()
+  let t = (y+j)*w+x
+  while i<x1 {
+   let p = (t+i).to_u64()
+   let v = b.d[(s+i).to_u64()]
+   a.d[p]=if op==0 { a.d[p]|v } else if op==1 { a.d[p]&v } else if op==2 { a.d[p]^v } else if op==3 { 1-(a.d[p]^v) } else { v }
+   i+=1
+  }
+ }
+}
+// The arithmetic decoder. A context is a byte: its place in the table, and which value it expects.
+const MQ:[u32;47] = [0x56010101,0x34010206,0x18010309,0x0AC1040C,0x0521051D,0x02212621,0x56010706,0x5401080E,0x4801090E,0x38010A0E,0x30010B11,0x24010C12,0x1C010D14,0x16011D15,0x56010F0E,0x5401100E,0x5101110F,0x48011210,0x38011311,0x34011412,0x30011513,0x28011613,0x24011714,0x22011815,0x1C011916,0x18011A17,0x16011B18,0x14011C19,0x12011D1A,0x11011E1B,0x0AC11F1C,0x09C1201D,0x08A1211E,0x0521221F,0x04412320,0x02A12421,0x02212522,0x01412623,0x01112724,0x00852825,0x00492926,0x00252A27,0x00152B28,0x00092C29,0x00052D2A,0x00012D2B,0x56012E2E]
+struct Mq { p:u64, end:u64, c:u32, a:u32, n:u32 }
+fn mq_open(d:[u8],p:u64,end:u64) -> Mq { let m = Mq{p:p,end:end,c:(if p<end { at(d,p).to_u32() } else { 255 })<<16,a:0x8000,n:0}; m.feed(d); m.c=m.c<<7; m.n-=7; m }
+fn Mq.feed(mut m:Mq,d:[u8]) {
+ let b = if m.p<m.end { at(d,m.p) } else { 255 }
+ let b1 = if m.p+1<m.end { at(d,m.p+1) } else { 255 }
+ if b==255 { if b1>0x8f { m.c+=0xff00; m.n=8 } else { m.p+=1; m.c+=b1.to_u32()<<9; m.n=7 } } else { m.p+=1; m.c+=b1.to_u32()<<8; m.n=8 }
+}
+fn Mq.bit(mut m:Mq,d:[u8],mut cx:Vec<u8>,i:u64) -> u32 {
+ let s = cx[i]
+ let e = MQ[(s>>1).to_u64()]
+ let qe = e>>16
+ let mps = (s&1).to_u32()
+ let v = mps
+ m.a-=qe
+ let low = m.a<qe
+ let up:bool = true
+ if m.c>>16<qe { up=low; m.a=qe } else {
+  m.c-=qe<<16
+  if m.a&0x8000!=0 { return mps }
+  up=!low
+ }
+ if up { cx[i]=(e>>8&255).to_u8()<<1|s&1 } else {
+  v=1-mps
+  // The three entries that doubt themselves turn round.
+  let j = (s>>1).to_u32()
+  let to = if j==0 || j==6 || j==14 { v } else { mps }
+  cx[i]=(e&255).to_u8()<<1|to.to_u8()
+ }
+ while true { if m.n==0 { m.feed(d) }; m.a=m.a<<1; m.c=m.c<<1; m.n-=1; if m.a&0x8000!=0 { break } }
+ v
+}
+// Whole numbers; the largest one there is stands for "none".
+const OOB:i64 = 0x7fffffffffff
+fn Mq.int(mut m:Mq,d:[u8],mut cx:Vec<u8>) -> i64 {
+ let prev:u64 = 1
+ let neg = m.step(d,mut cx,mut prev)
+ let n:u32 = 32
+ let add:i64 = 4436
+ for (len,base) in [(2u32,0i64),(4,4),(6,20),(8,84),(12,340)] { if m.step(d,mut cx,mut prev)==0 { n=len; add=base; break } }
+ let v:i64 = 0
+ for _ in 0..n { v=v<<1|m.step(d,mut cx,mut prev).to_i64() }
+ v+=add
+ if neg==0 { v } else if v==0 { OOB } else { 0-v }
+}
+fn Mq.step(mut m:Mq,d:[u8],mut cx:Vec<u8>,mut prev:u64) -> u32 { let b = m.bit(d,mut cx,prev); prev=if prev<256 { prev<<1|b.to_u64() } else { (prev<<1|b.to_u64())&511|256 }; b }
+fn Mq.id(mut m:Mq,d:[u8],mut cx:Vec<u8>,len:u32) -> u64 { let prev:u64 = 1; for _ in 0..len { let b = m.bit(d,mut cx,prev); prev=prev<<1|b.to_u64() }; prev-(1u64<<len.to_u64()) }
+struct Tones { dt:Vec<u8>, fs:Vec<u8>, ds:Vec<u8>, it:Vec<u8>, ri:Vec<u8>, rdw:Vec<u8>, rdh:Vec<u8>, rdx:Vec<u8>, rdy:Vec<u8>, dh:Vec<u8>, dw:Vec<u8>, ex:Vec<u8>, ai:Vec<u8>, id:Vec<u8>, gb:Vec<u8>, gr:Vec<u8> }
+fn tones(len:u32) -> Tones { let z = Vec.filled<u8>(512,0); Tones{dt:z.clone(),fs:z.clone(),ds:z.clone(),it:z.clone(),ri:z.clone(),rdw:z.clone(),rdh:z.clone(),rdx:z.clone(),rdy:z.clone(),dh:z.clone(),dw:z.clone(),ex:z.clone(),ai:z.clone(),id:Vec.filled<u8>(1u64<<(std.num.min(len,24)+1).to_u64(),0),gb:Vec.filled<u8>(65536,0),gr:Vec.filled<u8>(8192,0)} }
+// A picture pixel by pixel, each guessed from its neighbours above and to the left.
+fn plain_area(d:[u8],mut m:Mq,mut cx:Vec<u8>,w:u64,h:u64,kind:u32,twice:bool,aim:Vec<i64>,skip:Bmp) -> Bmp {
+ let b = bmp(w,h,0)
+ if b.w==0 { return b }
+ let sh:[u32;7] = if kind==0 { [5,2,11,7,3,4,4] } else if kind==1 { [4,2,9,6,3,3,3] } else if kind==2 { [3,1,7,5,2,2,2] } else { [0,0,10,6,2,4,4] }
+ let n2 = sh[0]
+ let l2 = sh[1].to_u64()
+ let s2 = sh[2]
+ let n1 = sh[3]
+ let l1 = sh[4].to_u64()
+ let s1 = sh[5]
+ let n0 = sh[6]
+ // Neighbours that the file has moved elsewhere.
+ let home:Vec<(i64,i64,u32)> = if kind==0 { [(3,-1,4),(-3,-1,10),(2,-2,11),(-2,-2,15)] } else if kind==1 { [(3,-1,3)] } else { [(2,-1,if kind==2 { 2 } else { 4 })] }
+ let gone:Vec<(i64,i64,u32)> = []
+ for i in 0..home.len() { if i*2+1<aim.len() { let (hx,hy,bit) = home[i]; if aim[i*2]!=hx || aim[i*2+1]!=hy { gone.push((aim[i*2],aim[i*2+1],bit)) } } }
+ let clear:u32 = 0xffffffff
+ for g2 in gone { let (_,_,bit) = g2; clear&=0xffffffffu32^(1u32<<bit) }
+ let same_ctx:u64 = if kind==0 { 0x9b25 } else if kind==1 { 0x0795 } else if kind==2 { 0x00e5 } else { 0x0195 }
+ let m2 = (1u32<<n2)-1
+ let m1 = (1u32<<n1)-1
+ let m0 = (1u32<<n0)-1
+ let same = false
+ let none2 = Vec.filled<u8>(w+4,0)
+ for y in 0..h {
+  if twice { if m.bit(d,mut cx,same_ctx)!=0 { same=!same }; if same { if y>0 { for x in 0..w { b.d[y*w+x]=b.d[(y-1)*w+x] } }; continue } }
+  let r = y*w
+  let up1 = none2.clone()
+  let up2 = none2.clone()
+  if y>0 { for x in 0..w { up1[x]=b.d[r-w+x] } }
+  if y>1 { for x in 0..w { up2[x]=b.d[r-w-w+x] } }
+  let w2:u32 = 0
+  let w1:u32 = 0
+  let w0:u32 = 0
+  for x in 0..l2 { w2=w2<<1|up2[x].to_u32() }
+  for x in 0..l1 { w1=w1<<1|up1[x].to_u32() }
+  for x in 0..w {
+   w2=(w2<<1|up2[x+l2].to_u32())&m2
+   w1=(w1<<1|up1[x+l1].to_u32())&m1
+   let v:u32 = 0
+   if !(skip.w>0 && dot(skip,x.to_i64(),y.to_i64())==1) {
+    let c = w2<<s2|w1<<s1|w0
+    if !gone.is_empty() { c&=clear; for g2 in gone { let (dx,dy,bit) = g2; c|=dot(b,x.to_i64()+dx,y.to_i64()+dy)<<bit } }
+    v=m.bit(d,mut cx,c.to_u64())
+    b.d[r+x]=v.to_u8()
+   }
+   w0=(w0<<1|v)&m0
+  }
+ }
+ b
+}
+// A picture from one that is almost the same.
+fn mended_area(d:[u8],mut m:Mq,mut cx:Vec<u8>,w:u64,h:u64,kind:u32,twice:bool,aim:Vec<i64>,from:Bmp,dx:i64,dy:i64) -> Bmp {
+ let b = bmp(w,h,0)
+ if b.w==0 { return b }
+ let same = false
+ let a0:i64 = if aim.len()>=4 { aim[0] } else { -1 }
+ let a1:i64 = if aim.len()>=4 { aim[1] } else { -1 }
+ let a2:i64 = if aim.len()>=4 { aim[2] } else { -1 }
+ let a3:i64 = if aim.len()>=4 { aim[3] } else { -1 }
+ for yy in 0..h {
+  if twice { if m.bit(d,mut cx,if kind==0 { 0x100 } else { 0x80 })!=0 { same=!same } }
+  let y = yy.to_i64()
+  let v = y-dy
+  for xx in 0..w {
+   let x = xx.to_i64()
+   let u = x-dx
+   if same {
+    let k = dot(from,u,v)
+    if k==dot(from,u-1,v-1) && k==dot(from,u,v-1) && k==dot(from,u+1,v-1) && k==dot(from,u-1,v) && k==dot(from,u+1,v) && k==dot(from,u-1,v+1) && k==dot(from,u,v+1) && k==dot(from,u+1,v+1) { b.d[yy*w+xx]=k.to_u8(); continue }
+   }
+   let c = dot(b,x-1,y)|dot(b,x+1,y-1)<<1|dot(b,x,y-1)<<2
+   if kind==0 { c|=dot(b,x+a0,y+a1)<<3|dot(from,u+1,v+1)<<4|dot(from,u,v+1)<<5|dot(from,u-1,v+1)<<6|dot(from,u+1,v)<<7|dot(from,u,v)<<8|dot(from,u-1,v)<<9|dot(from,u+1,v-1)<<10|dot(from,u,v-1)<<11|dot(from,u+a2,v+a3)<<12 }
+   else { c|=dot(b,x-1,y-1)<<3|dot(from,u+1,v+1)<<4|dot(from,u,v+1)<<5|dot(from,u+1,v)<<6|dot(from,u,v)<<7|dot(from,u-1,v)<<8|dot(from,u,v-1)<<9 }
+   b.d[yy*w+xx]=m.bit(d,mut cx,c.to_u64()).to_u8()
+  }
+ }
+ b
+}
+// Code tables: standard ones, ones the file brings along, and one made for the letters of a text.
+@derive(Copy)
+struct Line2 { len:u32, more:u32, low:i64, kind:u32, code:u32 }
+fn coded(move l:Vec<Line2>) -> Vec<Line2> {
+ let code:u32 = 0
+ for n in 1u32..33 { code=(code<<1); for i in 0..l.len() { if l[i].len==n { l[i].code=code; code=std.u32.wrapping_add(code,1) } } }
+ l
+}
+fn table_std(n:u64) -> Vec<Line2> { let l:Vec<Line2> = []; for i in JB_AT[n-1]..JB_AT[n] { l.push(Line2{len:JB_LINES[i*4].to_u32(),more:JB_LINES[i*4+1].to_u32(),low:JB_LINES[i*4+2].to_i64(),kind:JB_LINES[i*4+3].to_u32(),code:0}) }; coded(move l) }
+fn bits_in(d:[u8],mut p:u64,n:u32) -> i64 { let v:i64 = 0; for _ in 0..n { v=v<<1|(at(d,p/8)>>(7-p%8).to_u8()&1).to_i64(); p+=1 }; v }
+fn table_own(d:[u8]) -> Vec<Line2> {
+ let f = at(d,0).to_u32()
+ let low = signed32(be32(d,1))
+ let high = signed32(be32(d,5))
+ let p:u64 = 72
+ let np = (f>>1&7)+1
+ let nr = (f>>4&7)+1
+ let l:Vec<Line2> = []
+ let at2 = low
+ while at2<high && p<d.len()*8 { let a = bits_in(d,mut p,np).to_u32(); let b = bits_in(d,mut p,nr).to_u32(); l.push(Line2{len:a,more:b,low:at2,kind:0,code:0}); at2+=1i64<<std.num.min(b,40).to_i64() }
+ l.push(Line2{len:bits_in(d,mut p,np).to_u32(),more:32,low:low-1,kind:1,code:0})
+ l.push(Line2{len:bits_in(d,mut p,np).to_u32(),more:32,low:at2,kind:2,code:0})
+ if f&1!=0 { l.push(Line2{len:bits_in(d,mut p,np).to_u32(),more:0,low:0,kind:3,code:0}) }
+ coded(move l)
+}
+fn coded_int(d:[u8],mut p:u64,t:Vec<Line2>) -> i64 {
+ let code:u32 = 0
+ for n in 1u32..33 {
+  code=(code<<1)|bits_in(d,mut p,1).to_u32()
+  for l in t { if l.len==n && l.code==code { if l.kind==3 { return OOB }; let v = bits_in(d,mut p,l.more); return if l.kind==1 { l.low-v } else { l.low+v } } }
+ }
+ OOB
+}
+// Letters set in rows.
+struct Text2 { huff:bool, refine:bool, w:u64, h:u64, count:u64, strips:i64, logs:u32, len:u32, back:u8, op:u32, turned:bool, corner:u32, gap:i64, kind:u32, aim:Vec<i64>, codes:Vec<Line2>, t:Vec<Vec<Line2>> }
+fn text_area(d:[u8],mut m:Mq,mut p:u64,mut c:Tones,o:Text2,syms:Vec<Bmp>) -> Bmp {
+ let b = bmp(o.w,o.h,o.back)
+ if b.w==0 { return b }
+ let up = 0-(if o.huff { coded_int(d,mut p,o.t[2]) } else { m.int(d,mut c.dt) })*o.strips
+ let first:i64 = 0
+ let n:u64 = 0
+ let end = d.len()
+ while n<o.count {
+  if o.huff && p/8>=end { break }
+  let dt = if o.huff { coded_int(d,mut p,o.t[2]) } else { m.int(d,mut c.dt) }
+  if dt==OOB { break }
+  up+=dt*o.strips
+  let fs = if o.huff { coded_int(d,mut p,o.t[0]) } else { m.int(d,mut c.fs) }
+  if fs==OOB || std.i64.abs(up)>1_000_000_000 { break }
+  first+=fs
+  let s = first
+  let more = true
+  while more {
+   let ct = if o.strips==1 { 0 } else if o.huff { bits_in(d,mut p,o.logs) } else { m.int(d,mut c.it) }
+   let id = if o.huff { coded_int(d,mut p,o.codes).to_u64() } else { m.id(d,mut c.id,o.len) }
+   let ri = if !o.refine { 0 } else if o.huff { bits_in(d,mut p,1) } else { m.int(d,mut c.ri) }
+   if ct==OOB || id>=syms.len() || std.i64.abs(s)>1_000_000_000 { return b }
+   let own = bmp(0,0,0)
+   if ri!=0 {
+    let rw = if o.huff { coded_int(d,mut p,o.t[3]) } else { m.int(d,mut c.rdw) }
+    let rh = if o.huff { coded_int(d,mut p,o.t[4]) } else { m.int(d,mut c.rdh) }
+    let rx = if o.huff { coded_int(d,mut p,o.t[5]) } else { m.int(d,mut c.rdx) }
+    let ry = if o.huff { coded_int(d,mut p,o.t[6]) } else { m.int(d,mut c.rdy) }
+    if rw==OOB || rh==OOB || rx==OOB || ry==OOB { return b }
+    let nw = syms[id].w.to_i64()+rw
+    let nh = syms[id].h.to_i64()+rh
+    if nw<=0 || nh<=0 || nw>100_000 || nh>100_000 { return b }
+    if o.huff {
+     let size = coded_int(d,mut p,o.t[7])
+     p=(p+7)/8*8
+     let to = p/8+std.num.min(natural(size),end)
+     let q = mq_open(d,p/8,std.num.min(to,end))
+     own=mended_area(d,mut q,mut c.gr,nw.to_u64(),nh.to_u64(),o.kind,false,o.aim,syms[id],(rw>>1)+rx,(rh>>1)+ry)
+     p=to*8
+    } else { own=mended_area(d,mut m,mut c.gr,nw.to_u64(),nh.to_u64(),o.kind,false,o.aim,syms[id],(rw>>1)+rx,(rh>>1)+ry) }
+   }
+   let sw = (if ri!=0 { own.w } else { syms[id].w }).to_i64()
+   let sh = (if ri!=0 { own.h } else { syms[id].h }).to_i64()
+   let ti = up+ct
+   if !o.turned && o.corner>=2 { s+=sw-1 } else if o.turned && (o.corner==0 || o.corner==2) { s+=sh-1 }
+   let x = if o.turned { ti } else { s }
+   let y = if o.turned { s } else { ti }
+   if o.corner>=2 { x-=sw-1 }
+   if o.corner==0 || o.corner==2 { y-=sh-1 }
+   if ri!=0 { lay_on(mut b,own,x,y,o.op) } else { lay_on(mut b,syms[id],x,y,o.op) }
+   if !o.turned && o.corner<2 { s+=sw-1 } else if o.turned && (o.corner==1 || o.corner==3) { s+=sh-1 }
+   n+=1
+   let ds = if o.huff { coded_int(d,mut p,o.t[1]) } else { m.int(d,mut c.ds) }
+   if ds==OOB || n>o.count+1_000_000 { more=false } else { s+=ds+o.gap }
+  }
+ }
+ b
+}
+fn log_up(n:u64) -> u32 { let k:u32 = 0; while (1u64<<k.to_u64())<n { k+=1 }; k }
+fn aims(d:[u8],mut p:u64,n:u64) -> Vec<i64> { let o:Vec<i64> = []; for _ in 0..n { let v = at(d,p).to_i64(); o.push(if v>127 { v-256 } else { v }); p+=1 }; o }
+fn from_fax(rows:Vec<u8>,w:u64,h:u64) -> Bmp { let b = bmp(w,h,0); let r = (w+7)/8; for y in 0..b.h { for x in 0..w { let q = y*r+x/8; if q<rows.len() { b.d[y*w+x]=rows[q]>>(7-x%8).to_u8()&1 } } }; b }
+fn fax_area(d:[u8],w:u64,h:u64,mut used:u64) -> Bmp { let (o,_,p) = unfax(d,Fax{k:-1,eol:false,align:false,cols:w,rows:h,block:true,black1:true}); used=(p+7)/8; from_fax(o,w,h) }
+struct Seg2 { n:u32, kind:u32, refs:Vec<u32>, from:u64, len:u64 }
+struct Kept { n:u32, syms:Vec<Bmp>, pats:Vec<Bmp>, table:Vec<Line2>, pic:Bmp, gb:Vec<u8>, gr:Vec<u8> }
+struct Desk { page:Bmp, tall:bool, back:u8, kept:Vec<Kept> }
+fn letters_of(d:[u8],g2:Seg2,k:Desk) -> Kept {
+ let out = Kept{n:g2.n,syms:[],pats:[],table:[],pic:bmp(0,0,0),gb:[],gr:[]}
+ let f = be16(d,0).to_u32()
+ let huff = f&1!=0
+ let agg = f&2!=0
+ let kind = f>>10&3
+ let rkind = f>>12&1
+ let q:u64 = 2
+ let aim = if huff { [] } else { aims(d,mut q,if kind==0 { 8 } else { 2 }) }
+ let raim = if agg && rkind==0 { aims(d,mut q,4) } else { [] }
+ let news = be32(d,q+4)
+ q+=8
+ let syms:Vec<Bmp> = []
+ let own:Vec<Vec<Line2>> = []
+ let last:u64 = NONE64
+ for r in g2.refs { for i in 0..k.kept.len() { if k.kept[i].n==r { for s in k.kept[i].syms { syms.push(s.clone()) }; if !k.kept[i].table.is_empty() { own.push(k.kept[i].table.clone()) }; if !k.kept[i].gb.is_empty() { last=i } } } }
+ let ins = syms.len()
+ if news>1_000_000 { return out }
+ let len = log_up(ins+news)
+ if huff { len=std.num.max(len,1) }
+ let c = tones(len)
+ if f&0x100!=0 && last!=NONE64 { c.gb=k.kept[last].gb.clone(); c.gr=k.kept[last].gr.clone() }
+ let z:u64 = 0
+ let t_dh:Vec<Line2> = []
+ let t_dw:Vec<Line2> = []
+ let t_size:Vec<Line2> = []
+ let t_agg:Vec<Line2> = []
+ let t_one:Vec<Line2> = []
+ let t_more:Vec<Line2> = []
+ if huff {
+  t_dh=pick_table(f>>2&3,[4,5,4],own,mut z)
+  t_dw=pick_table(f>>4&3,[2,3,2],own,mut z)
+  t_size=pick_table(if f&0x40!=0 { 3 } else { 0 },[1,1,1],own,mut z)
+  t_agg=pick_table(if f&0x80!=0 { 3 } else { 0 },[1,1,1],own,mut z)
+  t_one=table_std(1)
+  t_more=table_std(15)
+ }
+ let m = mq_open(d,q,if huff { q } else { d.len() })
+ let p = q*8
+ let high:i64 = 0
+ let none2 = bmp(0,0,0)
+ let done:u64 = 0
+ let set = Text2{huff:huff,refine:true,w:0,h:0,count:0,strips:1,logs:0,len:len,back:0,op:0,turned:false,corner:1,gap:0,kind:rkind,aim:raim.clone(),codes:[],t:if huff { [table_std(6),table_std(8),table_std(11),table_std(15),table_std(15),table_std(15),table_std(15),table_std(1)] } else { [] }}
+ while done<news {
+  let dh = if huff { coded_int(d,mut p,t_dh) } else { m.int(d,mut c.dh) }
+  if dh==OOB { break }
+  high+=dh
+  if high<0 || high>65535 { break }
+  let wide:i64 = 0
+  let total:u64 = 0
+  let widths:Vec<u64> = []
+  while true {
+   let dw = if huff { coded_int(d,mut p,t_dw) } else { m.int(d,mut c.dw) }
+   if dw==OOB || done>=news { break }
+   wide+=dw
+   if wide<0 || wide>65535 { return out }
+   let w = wide.to_u64()
+   let h = high.to_u64()
+   if !huff && !agg { syms.push(plain_area(d,mut m,mut c.gb,w,h,kind,false,aim,none2)) }
+   else if agg {
+    let n = if huff { coded_int(d,mut p,t_agg) } else { m.int(d,mut c.ai) }
+    if n==1 {
+     let id = if huff { bits_in(d,mut p,len).to_u64() } else { m.id(d,mut c.id,len) }
+     let rx = if huff { coded_int(d,mut p,t_more) } else { m.int(d,mut c.rdx) }
+     let ry = if huff { coded_int(d,mut p,t_more) } else { m.int(d,mut c.rdy) }
+     if id>=syms.len() || rx==OOB || ry==OOB { return out }
+     let from = syms[id].clone()
+     if huff {
+      let size = coded_int(d,mut p,t_one)
+      p=(p+7)/8*8
+      let to = std.num.min(p/8+natural(size),d.len())
+      let e = mq_open(d,p/8,to)
+      syms.push(mended_area(d,mut e,mut c.gr,w,h,rkind,false,raim,from,rx,ry))
+      p=to*8
+     } else { syms.push(mended_area(d,mut m,mut c.gr,w,h,rkind,false,raim,from,rx,ry)) }
+    } else {
+     if n<0 || n>1_000_000 { return out }
+     set.w=w
+     set.h=h
+     set.count=n.to_u64()
+     if huff { let l:Vec<Line2> = []; for i in 0..syms.len() { l.push(Line2{len:len,more:0,low:i.to_i64(),kind:0,code:i.to_u32()}) }; set.codes=move l }
+     let one = text_area(d,mut m,mut p,mut c,set,syms)
+     syms.push(move one)
+    }
+   } else { widths.push(w); total+=w }
+   done+=1
+  }
+  if huff && !agg {
+   let size = natural(coded_int(d,mut p,t_size))
+   p=(p+7)/8*8
+   let from = p/8
+   let h = high.to_u64()
+   let row = (total+7)/8
+   let n = if size==0 { row*h } else { size }
+   let all = if size==0 { from_fax(cut(d,from,n).to_vec(),total,h) } else { let u:u64 = 0; fax_area(cut(d,from,n),total,h,mut u) }
+   p=(from+n)*8
+   let x:i64 = 0
+   for w in widths { let s = bmp(w,h,0); if s.w>0 { lay_on(mut s,all,0-x,0,0) }; x+=w.to_i64(); syms.push(move s) }
+  }
+ }
+ // Which of the letters, old and new, are handed on.
+ let i:u64 = 0
+ let on = false
+ let guard:u64 = 0
+ while i<ins+news && guard<2_000_000 {
+  let run = if huff { coded_int(d,mut p,t_one) } else { m.int(d,mut c.ex) }
+  if run==OOB || run<0 { break }
+  for _ in 0..run.to_u64() { if i>=ins+news { break }; if on && i<syms.len() { out.syms.push(syms[i].clone()) }; i+=1 }
+  on=!on
+  guard+=1
+ }
+ if f&0x200!=0 { out.gb=c.gb.clone(); out.gr=c.gr.clone() }
+ out
+}
+fn pick_table(sel:u32,std3:[u64;3],own:Vec<Vec<Line2>>,mut z:u64) -> Vec<Line2> { if sel==3 { let i = z; z+=1; if i<own.len() { own[i].clone() } else { table_std(1) } } else { table_std(std3[sel.to_u64()]) } }
+fn text_seg(d:[u8],g2:Seg2,k:Desk,w:u64,h:u64) -> Bmp {
+ let q:u64 = 17
+ let f = be16(d,q).to_u32()
+ q+=2
+ let huff = f&1!=0
+ let hf:u32 = 0
+ if huff { hf=be16(d,q).to_u32(); q+=2 }
+ let refine = f&2!=0
+ let aim = if refine && f>>15==0 { aims(d,mut q,4) } else { [] }
+ let count = be32(d,q)
+ q+=4
+ let syms:Vec<Bmp> = []
+ let own:Vec<Vec<Line2>> = []
+ for r in g2.refs { for i in 0..k.kept.len() { if k.kept[i].n==r { for s in k.kept[i].syms { syms.push(s.clone()) }; if !k.kept[i].table.is_empty() { own.push(k.kept[i].table.clone()) } } } }
+ let gap = (f>>10&31).to_i64()
+ let len = log_up(syms.len())
+ let o = Text2{huff:huff,refine:refine,w:w,h:h,count:count,strips:1i64<<(f>>2&3).to_i64(),logs:f>>2&3,len:len,back:(f>>9&1).to_u8(),op:f>>7&3,turned:f&0x40!=0,corner:f>>4&3,gap:if gap>15 { gap-32 } else { gap },kind:f>>15,aim:move aim,codes:[],t:[]}
+ let p = q*8
+ let z:u64 = 0
+ if huff {
+  o.t=[pick_table(hf&3,[6,7,6],own,mut z)]
+  o.t.push(pick_table(hf>>2&3,[8,9,10],own,mut z))
+  o.t.push(pick_table(hf>>4&3,[11,12,13],own,mut z))
+  for s in [6u32,8,10,12] { o.t.push(pick_table(hf>>s&3,[14,15,14],own,mut z)) }
+  o.t.push(pick_table(if hf>>14&1==1 { 3 } else { 0 },[1,1,1],own,mut z))
+  // The lengths of the letters' own codes are coded themselves.
+  let runs:Vec<Line2> = []
+  for i in 0u64..35 { runs.push(Line2{len:bits_in(d,mut p,4).to_u32(),more:0,low:i.to_i64(),kind:0,code:0}) }
+  let rt = coded(move runs)
+  let l:Vec<Line2> = []
+  while l.len()<syms.len() && p/8<d.len() {
+   let r = coded_int(d,mut p,rt)
+   if r==OOB { break }
+   if r<32 { let i = l.len().to_i64(); l.push(Line2{len:r.to_u32(),more:0,low:i,kind:0,code:0}); continue }
+   let before = if l.is_empty() { 0 } else { l[l.len()-1].len }
+   let n = if r==32 { bits_in(d,mut p,2)+3 } else if r==33 { bits_in(d,mut p,3)+3 } else { bits_in(d,mut p,7)+11 }
+   for _ in 0..n { let i = l.len().to_i64(); l.push(Line2{len:if r==32 { before } else { 0 },more:0,low:i,kind:0,code:0}) }
+  }
+  p=(p+7)/8*8
+  o.codes=coded(move l)
+ }
+ let c = tones(len)
+ let m = mq_open(d,q,if huff { q } else { d.len() })
+ text_area(d,mut m,mut p,mut c,o,syms)
+}
+fn patterns_of(d:[u8],n:u32) -> Kept {
+ let out = Kept{n:n,syms:[],pats:[],table:[],pic:bmp(0,0,0),gb:[],gr:[]}
+ let f = at(d,0).to_u32()
+ let w = at(d,1).to_u64()
+ let h = at(d,2).to_u64()
+ let most = be32(d,3)
+ if w==0 || h==0 || most>100_000 { return out }
+ let all = bmp(0,0,0)
+ let u:u64 = 0
+ if f&1!=0 { all=fax_area(cut(d,7,d.len()),(most+1)*w,h,mut u) }
+ else { let m = mq_open(d,7,d.len()); let cx = Vec.filled<u8>(65536,0); let aim:Vec<i64> = [0-w.to_i64(),0,-3,-1,2,-2,-2,-2]; all=plain_area(d,mut m,mut cx,(most+1)*w,h,f>>1&3,false,aim,bmp(0,0,0)) }
+ for i in 0..=most { let s = bmp(w,h,0); lay_on(mut s,all,0-(i*w).to_i64(),0,0); out.pats.push(move s) }
+ out
+}
+fn halftone(d:[u8],g2:Seg2,k:Desk,w:u64,h:u64) -> Bmp {
+ let f = at(d,17).to_u32()
+ let gw = be32(d,18)
+ let gh = be32(d,22)
+ let gx = signed32(be32(d,26))
+ let gy = signed32(be32(d,30))
+ let rx = be16(d,34).to_i64()
+ let ry = be16(d,36).to_i64()
+ let b = bmp(w,h,(f>>7).to_u8())
+ let which:u64 = NONE64
+ for r in g2.refs { for i in 0..k.kept.len() { if k.kept[i].n==r && !k.kept[i].pats.is_empty() { which=i } } }
+ if which==NONE64 || b.w==0 || gw==0 || gh==0 || gw*gh>100_000_000 { return b }
+ let n = k.kept[which].pats.len()
+ let pw = k.kept[which].pats[0].w.to_i64()
+ let ph = k.kept[which].pats[0].h.to_i64()
+ let skip = bmp(0,0,0)
+ if f&8!=0 { skip=bmp(gw,gh,0); for m in 0..gh { for j in 0..gw { let x = (gx+m.to_i64()*ry+j.to_i64()*rx)>>8; let y = (gy+m.to_i64()*rx-j.to_i64()*ry)>>8; if x+pw<=0 || x>=w.to_i64() || y+ph<=0 || y>=h.to_i64() { skip.d[m*gw+j]=1 } } } }
+ let bits = log_up(n)
+ let kind = f>>1&3
+ let gray = Vec.filled<u32>(gw*gh,0)
+ let m = mq_open(d,38,d.len())
+ let cx = Vec.filled<u8>(65536,0)
+ let aim:Vec<i64> = [if kind<=1 { 3 } else { 2 },-1,-3,-1,2,-2,-2,-2]
+ let from:u64 = 38
+ let last = Vec.filled<u8>(gw*gh,0)
+ for _ in 0..bits {
+  let plane = if f&1!=0 { let u:u64 = 0; let r = fax_area(cut(d,from,d.len()),gw,gh,mut u); from+=u; r } else { plain_area(d,mut m,mut cx,gw,gh,kind,false,aim,skip) }
+  if plane.w==0 { return b }
+  for i in 0..gw*gh { let v = plane.d[i]^last[i]; last[i]=v; gray[i]=gray[i]<<1|v.to_u32() }
+ }
+ for mm in 0..gh { for j in 0..gw { let x = (gx+mm.to_i64()*ry+j.to_i64()*rx)>>8; let y = (gy+mm.to_i64()*rx-j.to_i64()*ry)>>8; let v = std.num.min(gray[mm*gw+j].to_u64(),n-1); lay_on(mut b,k.kept[which].pats[v],x,y,f>>4&7) } }
+ b
+}
+fn segments_in(d:[u8]) -> Vec<Seg2> {
+ let out:Vec<Seg2> = []
+ let p:u64 = 0
+ let spread = false
+ if at(d,0)==0x97 && has(d,1,"JB2") { let f = at(d,8); spread=f&1==0; p=if f&2==0 { 13 } else { 9 } }
+ while p+11<=d.len() && out.len()<100_000 {
+  let n = be32(d,p).to_u32()
+  let f = at(d,p+4)
+  p+=5
+  let c = (at(d,p)>>5).to_u64()
+  if c==7 { c=be32(d,p)&0x1fffffff; p+=4+(c+8)/8 } else { p+=1 }
+  if c>100_000 { break }
+  let refs:Vec<u32> = []
+  for _ in 0..c { if n<=256 { refs.push(at(d,p).to_u32()); p+=1 } else if n<=65536 { refs.push(be16(d,p).to_u32()); p+=2 } else { refs.push(be32(d,p).to_u32()); p+=4 } }
+  p+=if f&0x40!=0 { 4 } else { 1 }
+  let len = be32(d,p)
+  p+=4
+  let kind = (f&63).to_u32()
+  if len==0xffffffff {
+   // Its end has to be looked for.
+   let mmr = at(d,p+17)&1!=0
+   let i = p+18
+   while i+6<=d.len() && !(if mmr { d[i]==0 && d[i+1]==0 } else { d[i]==0xff && d[i+1]==0xac }) { i+=1 }
+   len=std.num.min(i+6,d.len())-p
+  }
+  out.push(Seg2{n:n,kind:kind,refs:move refs,from:p,len:len})
+  if !spread { p+=len }
+  if kind==51 { break }
+ }
+ if spread { for i in 0..out.len() { out[i].from=p; p+=out[i].len } }
+ out
+}
+fn work_through(d:[u8],mut k:Desk) {
+ for s in segments_in(d) {
+  let b = cut(d,s.from,s.len)
+  let kind = s.kind
+  if kind==0 { let r = letters_of(b,s,k); k.kept.push(move r); continue }
+  if kind==16 { k.kept.push(patterns_of(b,s.n)); continue }
+  if kind==53 { k.kept.push(Kept{n:s.n,syms:[],pats:[],table:table_own(b),pic:bmp(0,0,0),gb:[],gr:[]}); continue }
+  if kind==48 {
+   let w = be32(b,0)
+   let h = be32(b,4)
+   k.back=(at(b,16)>>2&1)
+   k.tall=h==0xffffffff
+   if k.tall { h=std.num.max(be16(b,17)&0x7fff,1) }
+   k.page=bmp(w,h,k.back)
+   continue
+  }
+  if kind==50 { if k.tall { taller(mut k,be32(b,0)+1) }; continue }
+  if kind<4 || kind>43 { continue }
+  let w = be32(b,0)
+  let h = be32(b,4)
+  let x = signed32(be32(b,8))
+  let y = signed32(be32(b,12))
+  let op = (at(b,16)&7).to_u32()
+  let r = bmp(0,0,0)
+  if kind==4 || kind==6 || kind==7 { r=text_seg(b,s,k,w,h) }
+  else if kind==20 || kind==22 || kind==23 { r=halftone(b,s,k,w,h) }
+  else if kind==36 || kind==38 || kind==39 {
+   let f = at(b,17).to_u32()
+   let q:u64 = 18
+   let u:u64 = 0
+   if s.len>18 && be32(d,s.from-4)==0xffffffff { h=std.num.min(h,be32(b,b.len()-4)) }
+   if f&1!=0 { r=fax_area(cut(b,18,b.len()),w,h,mut u) } else {
+    let aim = aims(b,mut q,if f>>1&3==0 { if f&16!=0 { 24 } else { 8 } } else { 2 })
+    let m = mq_open(b,q,b.len())
+    let cx = Vec.filled<u8>(65536,0)
+    r=plain_area(b,mut m,mut cx,w,h,f>>1&3,f&8!=0,aim,bmp(0,0,0))
+   }
+  } else if kind==40 || kind==42 || kind==43 {
+   let f = at(b,17).to_u32()
+   let q:u64 = 18
+   let aim = if f&1==0 { aims(b,mut q,4) } else { [] }
+   let from = bmp(0,0,0)
+   for z in s.refs { for i in 0..k.kept.len() { if k.kept[i].n==z && k.kept[i].pic.w>0 { from=k.kept[i].pic.clone() } } }
+   if from.w==0 { from=bmp(w,h,0); if from.w>0 { lay_on(mut from,k.page,0-x,0-y,4) } }
+   let m = mq_open(b,q,b.len())
+   let cx = Vec.filled<u8>(8192,0)
+   r=mended_area(b,mut m,mut cx,w,h,f&1,f&2!=0,aim,from,0,0)
+  } else { continue }
+  if r.w==0 { continue }
+  if kind==4 || kind==20 || kind==36 || kind==40 { k.kept.push(Kept{n:s.n,syms:[],pats:[],table:[],pic:move r,gb:[],gr:[]}); continue }
+  if k.tall && y+h.to_i64()>k.page.h.to_i64() { taller(mut k,natural(y)+h) }
+  lay_on(mut k.page,r,x,y,op)
+ }
+}
+fn taller(mut k:Desk,h:u64) { if h>k.page.h && h<200_000 && h*k.page.w<400_000_000 { let v = k.back; k.page.d.resize_u8(h*k.page.w,v); k.page.h=h } }
+// Rows of bits, white is 1, as PDF wants them.
+fn unjbig(d:[u8],shared:[u8],w:u64,h:u64) -> Vec<u8> {
+ let k = Desk{page:bmp(0,0,0),tall:false,back:0,kept:[]}
+ work_through(shared,mut k)
+ work_through(d,mut k)
+ let row = (w+7)/8
+ let out = Vec.filled<u8>(row*h,255)
+ for y in 0..std.num.min(h,k.page.h) { for x in 0..std.num.min(w,k.page.w) { if k.page.d[y*k.page.w+x]!=0 { out[y*row+x/8]^=0x80u8>>(x%8).to_u8() } } }
+ out
+}
+const JB_LINES:[i32;736] = [1,4,0,0,2,8,16,0,3,16,272,0,3,32,65808,2,1,0,0,0,2,0,1,0,3,0,2,0,4,3,3,0,5,6,11,0,6,32,75,2,6,0,0,3,8,8,-256,0,1,0,0,0,2,0,1,0,3,0,2,0,4,3,3,0,5,6,11,0,8,32,-257,1,7,32,75,2,6,0,0,3,1,0,1,0,2,0,2,0,3,0,3,0,4,3,4,0,5,6,12,0,5,32,76,2,7,8,-255,0,1,0,1,0,2,0,2,0,3,0,3,0,4,3,4,0,5,6,12,0,7,32,-256,1,6,32,76,2,5,10,-2048,0,4,9,-1024,0,4,8,-512,0,4,7,-256,0,5,6,-128,0,5,5,-64,0,4,5,-32,0,2,7,0,0,3,7,128,0,3,8,256,0,4,9,512,0,4,10,1024,0,6,32,-2049,1,6,32,2048,2,4,9,-1024,0,3,8,-512,0,4,7,-256,0,5,6,-128,0,5,5,-64,0,4,5,-32,0,4,5,0,0,5,5,32,0,5,6,64,0,4,7,128,0,3,8,256,0,3,9,512,0,3,10,1024,0,5,32,-1025,1,5,32,2048,2,8,3,-15,0,9,1,-7,0,8,1,-5,0,9,0,-3,0,7,0,-2,0,4,0,-1,0,2,1,0,0,5,0,2,0,6,0,3,0,3,4,4,0,6,1,20,0,4,4,22,0,4,5,38,0,5,6,70,0,5,7,134,0,6,7,262,0,7,8,390,0,6,10,646,0,9,32,-16,1,9,32,1670,2,2,0,0,3,8,4,-31,0,9,2,-15,0,8,2,-11,0,9,1,-7,0,7,1,-5,0,4,1,-3,0,3,1,-1,0,3,1,1,0,5,1,3,0,6,1,5,0,3,5,7,0,6,2,39,0,4,5,43,0,4,6,75,0,5,7,139,0,5,8,267,0,6,8,523,0,7,9,779,0,6,11,1291,0,9,32,-32,1,9,32,3339,2,2,0,0,3,7,4,-21,0,8,0,-5,0,7,0,-4,0,5,0,-3,0,2,2,-2,0,5,0,2,0,6,0,3,0,7,0,4,0,8,0,5,0,2,6,6,0,5,5,70,0,6,5,102,0,6,6,134,0,6,7,198,0,6,8,326,0,6,9,582,0,6,10,1094,0,7,11,2118,0,8,32,-22,1,8,32,4166,2,2,0,0,3,1,0,1,0,2,1,2,0,4,0,4,0,4,1,5,0,5,1,7,0,5,2,9,0,6,2,13,0,7,2,17,0,7,3,21,0,7,4,29,0,7,5,45,0,7,6,77,0,7,32,141,2,1,0,1,0,2,0,2,0,3,1,3,0,5,0,5,0,5,1,6,0,6,1,8,0,7,0,10,0,7,1,11,0,7,2,13,0,7,3,17,0,7,4,25,0,8,5,41,0,8,32,73,2,1,0,1,0,3,0,2,0,4,0,3,0,5,0,4,0,4,1,5,0,3,3,7,0,6,1,15,0,6,2,17,0,6,3,21,0,6,4,29,0,6,5,45,0,7,6,77,0,7,32,141,2,3,0,-2,0,3,0,-1,0,1,0,0,0,3,0,1,0,3,0,2,0,7,4,-24,0,6,2,-8,0,5,1,-4,0,4,0,-2,0,3,0,-1,0,1,0,0,0,3,0,1,0,4,0,2,0,5,1,3,0,6,2,5,0,7,4,9,0,7,32,-25,1,7,32,25,2]
+const JB_AT:[u64;16] = [0,4,11,20,26,34,48,63,84,106,127,140,153,166,171,184]

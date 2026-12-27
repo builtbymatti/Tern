@@ -1,0 +1,506 @@
+namespace engine
+// Unpacks pictures and brings them to the size they are drawn at. Both happen once, for many pictures at a time,
+// before the first band starts.
+// 1: one bit a pixel. 2: one byte. 4: the finished colour. The table turns a sample into a colour.
+// Unpacked as it comes. Of a big photograph only the rows from `top` on may be there.
+struct Raw { w:u64, h:u64, kind:u8, d:Vec<u8>, lut:Vec<u32>, px:Vec<u32>, row:u64, clear:bool, top:u64 }
+// Of a big picture only the rows from `y0` to `y1` may be there: those that a drawing needed.
+struct Cast { w:u64, h:u64, px:Vec<u32>, stencil:bool, y0:u64, y1:u64 }
+fn no_raw() -> Raw { Raw{w:0,h:0,kind:0,d:[],lut:[],px:[],row:0,clear:false,top:0} }
+fn jpeg_parts(d:[u8]) -> (u64,u64,u64,i64) {
+ let i:u64 = 2
+ let adobe:i64 = -1
+ while i+9<d.len() {
+  if d[i]!=255 { i+=1; continue }
+  let m = d[i+1]
+  if m==255 { i+=1; continue }
+  if m==0xd8 || m==1 || (m>=0xd0 && m<=0xd7) { i+=2; continue }
+  if m>=0xc0 && m<=0xcf && m!=0xc4 && m!=0xc8 && m!=0xcc { return (be16(d,i+7),be16(d,i+5),at(d,i+9).to_u64(),adobe) }
+  if m==0xee && has(d,i+4,"Adobe") { adobe=at(d,i+15).to_i64() }
+  if m==0xda { break }
+  i+=2+be16(d,i+2)
+ }
+ (0,0,0,adobe)
+}
+// `want` is how many pixels across are needed; a JPEG can be unpacked smaller than it is.
+fn unpack_picture(f:File,mut k:Keep,a:Album,i:u32,want_w:u64,want_h:u64) -> Raw needs { Pix } {
+ let p = a.pics[i.to_u64()]
+ let .Stream{d,..} = p.o else { return no_raw() }
+ let l = if p.own.is_empty() { f.unpack(mut k,p.o) } else { f.strip(mut k,d,p.own.clone()) }
+ let r = no_raw()
+ let n = parts_of(p.space)
+ let unknown = p.space is .Card{table,..} && (if p.space is .Card{table,..} { table.is_empty() } else { false })
+ if l.left=="DCTDecode" || l.left=="DCT" {
+  let (jw,jh,jn,_) = jpeg_parts(l.b)
+  if jw==0 || jh==0 { return r }
+  // Anything but plain colours goes through the slower, exact way.
+  let odd = jn==3 && !unknown && (!(p.space is .Rgb) || !same_range(p))
+  if jn==4 || (n!=jn && !unknown && n!=1) || odd {
+   let (w4,h4,n4,raw4) = unjpeg(l.b)
+   if w4==0 { return r }
+   let sp = if unknown || parts_of(p.space)!=n4 { if n4==4 { Space.Cmyk } else if n4==1 { Space.Gray } else { Space.Rgb } } else { p.space.clone() }
+   let p2 = Pic{w:w4,h:h4,bits:8,..p.clone()}
+   r.w=w4
+   r.h=h4
+   colors(p2,sp,raw4,n4,8,w4*n4,mut r)
+   if p.veil!=NO { veiled(f,mut k,a,p.veil,mut r) }
+   return r
+  }
+  let s:u32 = 8
+  while s>1 && jw*(s/2).to_u64()/8>=want_w && jh*(s/2).to_u64()/8>=want_h && want_w>0 { s=s/2 }
+  let out:Vec<u8> = []
+  let (w,h) = try { image.decode_jpeg_into(l.b,image.Caps{max_pixels:400_000_000},image.JpegOptions{scale:s},mut out)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit{..} => (0u32,0u32) }
+  if w==0 || h==0 {
+   let (w3,h3,n3,raw3) = unjpeg(l.b)
+   if w3==0 { return r }
+   w=w3.to_u32()
+   h=h3.to_u32()
+   out=Vec.with_capacity_u8(w3*h3*4)
+   for j in 0..w3*h3 { if n3==1 { let v = raw3[j]; out.push(v); out.push(v); out.push(v) } else { out.push(raw3[j*n3]); out.push(raw3[j*n3+1]); out.push(raw3[j*n3+(if n3>2 { 2 } else { 1 })]) }; out.push(255) }
+  }
+  r.w=w.to_u64()
+  r.h=h.to_u64()
+  let count = r.w*r.h
+  if jn==1 || (n==1 && !unknown) {
+   r.kind=2
+   r.row=r.w
+   r.d=Vec.with_capacity_u8(count)
+   for j in 0..count { r.d.push(out[j*4]) }
+   r.lut=table_for(p,if unknown { Space.Gray } else { p.space.clone() },8)
+  } else {
+   r.kind=4
+   r.px=Vec.with_capacity(count)
+   for j in 0..count { r.px.push(out[j*4].to_u32()|out[j*4+1].to_u32()<<8|out[j*4+2].to_u32()<<16|0xff000000) }
+  }
+ } else if l.left=="JPXDecode" {
+  let q = unjpx(l.b)
+  if q.w==0 || q.h==0 { return r }
+  // What is over is transparency, or something else that is not a colour.
+  let sp = if unknown || n>q.n { if q.n>=3 { Space.Rgb } else { Space.Gray } } else { p.space.clone() }
+  if q.n>=4 && unknown && jpx_cmyk(l.b) { sp=Space.Cmyk }
+  let p2 = Pic{w:q.w,h:q.h,bits:q.bits,..p.clone()}
+  r.w=q.w
+  r.h=q.h
+  colors(p2,sp,q.d,parts_of(sp),q.bits,q.row,mut r,q.n)
+ } else if l.left!="" { return no_raw() }
+ else {
+  let bits = if p.bits==0 { 8 } else { p.bits }
+  if bits>16 { return r }
+  let sp = if unknown { Space.Gray } else { p.space.clone() }
+  r.w=p.w
+  r.h=p.h
+  let row = (p.w*n*bits+7)/8
+  if n==1 && bits<=8 && p.key.is_empty() {
+   r.lut=if p.stencil { let one = if p.dec.len()>=2 && p.dec[0]>p.dec[1] { true } else { false }; if one { [0,0xffffffff] } else { [0xffffffff,0] } } else { table_for(p,sp,bits) }
+   if bits==1 { r.kind=1; r.row=row; r.d=l.b.clone(); r.d.resize_u8(row*p.h,if p.stencil && r.lut[0]!=0 { 255 } else { 0 }) }
+   else if bits==8 { r.kind=2; r.row=row; r.d=l.b.clone(); r.d.resize_u8(row*p.h,0) }
+   else { r.kind=2; r.row=p.w; r.d=Vec.with_capacity_u8(p.w*p.h); for y in 0..p.h { for x in 0..p.w { r.d.push(bits_at(l.b,y*row*8+x*bits,bits).to_u8()) } } }
+  } else { colors(p,sp,l.b,n,bits,row,mut r) }
+ }
+ if p.stencil { r.clear=true }
+ if p.veil!=NO { veiled(f,mut k,a,p.veil,mut r) }
+ r
+}
+// From this many bytes on a JPEG is worth all cores.
+const BIG:u64 = 100_000
+fn quick_picture(f:File,mut k:Keep,a:Album,x:Wish) -> Raw needs { std.tasks.Tasks, Pix } {
+ let r = no_raw()
+ let p = a.pics[x.pic.to_u64()]
+ if !p.own.is_empty() || p.w*p.h<300_000 { return r }
+ let .Stream{d,len,..} = p.o else { return r }
+ if len<BIG || !names_jpeg(f,mut k,d) { return r }
+ let l = f.unpack(mut k,p.o)
+ let (jw,jh,jn,_) = jpeg_parts(l.b)
+ let n = parts_of(p.space)
+ let unknown = p.space is .Card{table,..} && (if p.space is .Card{table,..} { table.is_empty() } else { false })
+ if jw==0 || jh==0 || (l.left!="DCTDecode" && l.left!="DCT") || (jn!=1 && jn!=3) || (n!=jn && !unknown) { return r }
+ if jn==3 && !unknown && (!(p.space is .Rgb) || !same_range(p)) { return r }
+ let size = eighths(jw,jh,x.w,x.h)
+ let tall = (jh*size+7)/8
+ let whole = p.veil!=NO
+ if !quick_jpeg(l.b,size,if whole { 0 } else { std.num.max(x.y0*tall/x.h,1)-1 },if whole { tall } else { x.y1*tall/x.h+2 },mut r) { return no_raw() }
+ if jn==1 { r.lut=table_for(p,if unknown { Space.Gray } else { p.space.clone() },8) }
+ if p.stencil { r.clear=true }
+ if p.veil!=NO { veiled(f,mut k,a,p.veil,mut r) }
+ r
+}
+fn names_jpeg(f:File,mut k:Keep,d:Dict) -> bool { let x = f.val(mut k,d,"Filter"); let y = f.val(mut k,d,"F"); if is_name(x,"DCTDecode") || is_name(y,"DCT") { return true }; if x is .List(v) { return !v.is_empty() && is_name(f.real(mut k,v[v.len()-1]),"DCTDecode") }; false }
+fn eighths(jw:u64,jh:u64,w:u64,h:u64) -> u64 { let s:u64 = 8; while s>1 && jw*(s/2)/8>=w && jh*(s/2)/8>=h && w>0 { s=s/2 }; s }
+fn same_range(p:Pic) -> bool { for j in 0..p.dec.len() { if p.dec[j]!=(if j%2==0 { 0.0 } else { 1.0 }) { return false } }; true }
+fn table_for(p:Pic,sp:Space,bits:u64) -> Vec<u32> {
+ let most = ((1u64<<bits)-1).to_f64()
+ let card = sp is .Card{..}
+ let a:f64 = if p.dec.len()>=2 { p.dec[0] } else { 0.0 }
+ let b:f64 = if p.dec.len()>=2 { p.dec[1] } else if card { most } else { 1.0 }
+ let out:Vec<u32> = []
+ for i in 0..1u64<<bits { let c:Vec<f64> = [a+i.to_f64()/most*(b-a)]; out.push(ink(sp,c)) }
+ out
+}
+// The colour space box of a JP2 file says twelve for four inks.
+fn jpx_cmyk(d:[u8]) -> bool { let i = find(d,0,std.num.min(d.len(),4096),"colr"); i+11<d.len() && d[i+4]==1 && be32(d,i+7)==12 }
+// `every` is how many samples a pixel takes, when that is more than its colour needs.
+fn colors(p:Pic,sp:Space,d:[u8],n:u64,bits:u64,row:u64,mut r:Raw,every:u64=0) {
+ let step = if every>n { every } else { n }
+ r.kind=4
+ r.px=Vec.with_capacity(p.w*p.h)
+ let most = ((1u64<<bits)-1).to_f64()
+ let plain = p.dec.len()<n*2
+ if !plain { plain=true; for j in 0..n { if p.dec[j*2]!=0.0 || p.dec[j*2+1]!=1.0 { plain=false } }; if sp is .Lab{..} { plain=false } }
+ let keyed = p.key.len()>=n*2
+ if bits==8 && plain && sp is .Rgb && !keyed {
+  for y in 0..p.h { let o = y*row; for x in 0..p.w { let q = o+x*step; r.px.push(if q+2<d.len() { d[q].to_u32()|d[q+1].to_u32()<<8|d[q+2].to_u32()<<16|0xff000000 } else { 0xffffffff }) } }
+  return
+ }
+ let c = Vec.filled<f64>(n,0.0)
+ let last:u64 = std.u64.MAX
+ let was:u32 = 0
+ for y in 0..p.h { for x in 0..p.w {
+  let q = y*row*8+x*step*bits
+  if q/8>=d.len() { r.px.push(0xffffffff); continue }
+  let sum:u64 = 0
+  let out_of = !keyed
+  for j in 0..n { let v = bits_at(d,q+j*bits,bits); sum=(sum<<13|sum>>51)^v; if keyed { if v.to_f64()<p.key[j*2] || v.to_f64()>p.key[j*2+1] { out_of=true } }; c[j]=if plain { v.to_f64()/most } else { p.dec[j*2]+v.to_f64()/most*(p.dec[j*2+1]-p.dec[j*2]) } }
+  if !out_of { r.px.push(0); continue }
+  if sum!=last || n>4 {
+   if plain { if sp is .Lab{r:lr,..} { c[0]=c[0]*100.0; for j in 1u64..3 { c[j]=lr[(j-1)*2]+c[j]*(lr[(j-1)*2+1]-lr[(j-1)*2]) } } else if sp is .Card{..} { c[0]=c[0]*most } }
+   was=ink(sp,c)
+   last=sum
+  }
+  r.px.push(was)
+ } }
+ if keyed { r.clear=true }
+}
+fn Raw.at(r:Raw,x:u64,y:u64) -> u32 {
+ if r.kind==4 { r.px[y*r.w+x] } else if r.kind==2 { let i = r.d[y*r.row+x].to_u64(); if i<r.lut.len() { r.lut[i] } else { 0 } } else { r.lut[(r.d[y*r.row+x/8]>>(7-x%8).to_u8()&1).to_u64()] }
+}
+// The picture's own transparency: another picture, whose size may be its own.
+fn veiled(f:File,mut k:Keep,a:Album,id:u32,mut r:Raw) needs { Pix } {
+ let m = unpack_picture(f,mut k,a,id,0,0)
+ if m.kind==0 || r.kind==0 { return }
+ let st = a.pics[id.to_u64()].stencil
+ let w = std.num.max(r.w,m.w)
+ let h = std.num.max(r.h,m.h)
+ if w*h>200_000_000 { w=r.w; h=r.h }
+ let out:Vec<u32> = Vec.with_capacity(w*h)
+ for y in 0..h {
+  let ry = y*r.h/h
+  let my = y*m.h/h
+  for x in 0..w {
+   let c = r.at(x*r.w/w,ry)
+   let v = m.at(x*m.w/w,my)
+   let q = if st { v>>24 } else { v&255 }
+   out.push(if q==255 { c } else { dim(c,q+(q>>7)) })
+  }
+ }
+ r.w=w
+ r.h=h
+ r.kind=4
+ r.px=move out
+ r.d=[]
+ r.clear=true
+}
+// Mean colour of the samples under every new pixel.
+struct Reach { i:u64, j:u64, a:f32, b:f32 }
+fn reaches(n:u64,to:u64) -> Vec<Reach> {
+ let out:Vec<Reach> = Vec.with_capacity(to)
+ let k = n.to_f64()/to.to_f64()
+ for x in 0..to {
+  let a = x.to_f64()*k
+  let b = std.f64.min((x+1).to_f64()*k,n.to_f64())
+  let i = a.floor().to_u64()
+  let j = std.num.min(std.f64.ceil(b-1e-9).to_u64(),n)
+  let l = std.num.max(j,i+1)-1
+  out.push(if l==i { Reach{i:i,j:i,a:(1.0/1.0f64).to_f32(),b:0.0} } else { Reach{i:i,j:l,a:(1.0-(a-i.to_f64())).to_f32(),b:(b-l.to_f64()).to_f32()} })
+ }
+ out
+}
+fn cast_rows(r:Raw,w:u64,h:u64,rx:Vec<Reach>,ry:Vec<Reach>,y0:u64,mut out:[u32]) {
+ let rows = out.len()/w
+ let gray = r.kind!=4
+ // Grey levels, or a two-colour table, are averaged as one number and coloured at the end.
+ let c0 = if r.kind==1 { r.lut[0] } else { 0 }
+ let c1 = if r.kind==1 { r.lut[1] } else { 0 }
+ let flat = r.kind==2 && is_ramp(r.lut)
+ let lanes:u64 = if r.kind==1 || flat { 1 } else { 4 }
+ let sum = Vec.filled<f32>(w*lanes,0.0)
+ let one = Vec.filled<f32>(w*lanes,0.0)
+ for y in 0..rows {
+  let q = ry[y0+y]
+  let total:f32 = 0.0
+  for i in 0..sum.len() { sum[i]=0.0 }
+  for s in q.i..=q.j {
+   let wt = if s==q.i { q.a } else if s==q.j { q.b } else { 1.0 }
+   if wt<=0.0 { continue }
+   total+=wt
+   squeeze(r,s-r.top,rx,lanes,mut one)
+   for i in 0..sum.len() { sum[i]+=one[i]*wt }
+  }
+  let k = 1.0/std.f32.max(total,1e-6)
+  let o = y*w
+  if r.kind==1 { for x in 0..w { let t = sum[x]*k; out[o+x]=lerp(c0,c1,t) } }
+  else if flat { for x in 0..w { let v = (sum[x]*k+0.5).to_u32(); out[o+x]=pack(v,v,v) } }
+  else { for x in 0..w { let v:u32 = 0; for c in 0u64..4 { v|=std.num.min((sum[x*4+c]*k+0.5).to_u32(),255)<<(c*8).to_u32() }; out[o+x]=v } }
+ }
+ let _ = gray
+ let _ = h
+}
+// The same for full colours, in whole numbers: four parts of a pixel travel in two words. The shares of a row add up to
+// 4096. Only for pictures that shrink by little, which is how JPEGs arrive here.
+@derive(Copy)
+struct Tap { i:u32, n:u32, a:u32, m:u32, b:u32 }
+fn taps_of(rx:Vec<Reach>) -> Vec<Tap> {
+ let out:Vec<Tap> = Vec.with_capacity(rx.len())
+ for q in rx {
+  let n = q.j-q.i
+  if n>8 { return [] }
+  if n==0 { out.push(Tap{i:q.i.to_u32(),n:0,a:4096,m:0,b:0}); continue }
+  let k = 4096.0/(q.a+q.b+(n-1).to_f32())
+  let m = (k+0.5).to_u32()
+  let a = std.num.min((q.a*k+0.5).to_u32(),4096-m*(n-1).to_u32())
+  out.push(Tap{i:q.i.to_u32(),n:n.to_u32(),a:a,m:m,b:4096-m*(n-1).to_u32()-a})
+ }
+ out
+}
+const EVEN:u64 = 0x000000ff000000ff
+@inline fn even(p:u32) -> u64 { let v = p.to_u64(); (v|v<<16)&EVEN }
+@inline fn odd(p:u32) -> u64 { let v = p.to_u64(); (v>>8|v<<8)&EVEN }
+@inline fn add(a:u64,b:u64) -> u64 { std.u64.wrapping_add(a,b) }
+@inline fn mul(a:u64,b:u64) -> u64 { std.u64.wrapping_mul(a,b) }
+// One row brought to its width. Eight more bits stay behind the point for the way down.
+fn squash(row:[u32],tx:Vec<Tap>,mut out:[u64]) {
+ for x in 0..tx.len() {
+  let q = tx[x]
+  let i = q.i.to_u64()
+  let p = row[i]
+  let e = mul(even(p),q.a.to_u64())
+  let o = mul(odd(p),q.a.to_u64())
+  if q.n>0 {
+   let last = i+q.n.to_u64()
+   for c in row[i+1..last] { e=add(e,mul(even(c),q.m.to_u64())); o=add(o,mul(odd(c),q.m.to_u64())) }
+   let c = row[last]
+   e=add(e,mul(even(c),q.b.to_u64()))
+   o=add(o,mul(odd(c),q.b.to_u64()))
+  }
+  out[x*2]=(add(e,0x0000000800000008)>>4)&0x0001ffff0001ffff
+  out[x*2+1]=(add(o,0x0000000800000008)>>4)&0x0001ffff0001ffff
+ }
+}
+fn cast_colours(r:Raw,w:u64,tx:Vec<Tap>,ry:Vec<Reach>,y0:u64,mut out:[u32]) {
+ let sum = Vec.filled<u64>(w*2,0)
+ let one = Vec.filled<u64>(w*2,0)
+ let held:u64 = NONE64
+ for y in 0..out.len()/w {
+  let q = ry[y0+y]
+  let total = if q.i==q.j { 1.0 } else { q.a+q.b+(q.j-q.i-1).to_f32() }
+  let left:u64 = 4096
+  for s in q.i..=q.j {
+   let part = if q.i==q.j || s==q.j { left } else { std.num.min((((if s==q.i { q.a } else { 1.0 })/total)*4096.0+0.5).to_u64(),left) }
+   left-=part
+   // The last row of one is mostly the first of the next.
+   if held!=s { squash(r.px.view_of()[(s-r.top)*r.w..(s-r.top+1)*r.w],tx,mut one.view_of_mut()); held=s }
+   if s==q.i { for i in 0..w*2 { sum[i]=mul(one[i],part) } } else { for i in 0..w*2 { sum[i]=add(sum[i],mul(one[i],part)) } }
+  }
+  let start = y*w
+  for x in 0..w {
+   let e = (add(sum[x*2],0x0008000000080000)>>20)&EVEN
+   let o = (add(sum[x*2+1],0x0008000000080000)>>20)&EVEN
+   out[start+x]=((e|e>>16|o<<8|o>>8)&0xffffffff).to_u32()
+  }
+ }
+}
+fn is_ramp(l:Vec<u32>) -> bool { if l.len()!=256 { return false }; for i in 0u64..256 { let v = i.to_u32(); if l[i]!=pack(v,v,v) { return false } }; true }
+fn lerp(a:u32,b:u32,t:f32) -> u32 { let v:u32 = 0; for c in 0u32..4 { let s = c*8; let x = (a>>s&255).to_f32(); let y = (b>>s&255).to_f32(); v|=(x+(y-x)*t+0.5).to_u32()<<s }; v }
+fn ones(d:[u8],from:u64,to:u64) -> u64 {
+ // Set bits between two places, eight at a time.
+ let n:u64 = 0
+ let i = from
+ while i<to && i%8!=0 { n+=(d[i/8]>>(7-i%8).to_u8()&1).to_u64(); i+=1 }
+ while i+8<=to { n+=std.u8.popcount(d[i/8]).to_u64(); i+=8 }
+ while i<to { n+=(d[i/8]>>(7-i%8).to_u8()&1).to_u64(); i+=1 }
+ n
+}
+fn squeeze(r:Raw,y:u64,rx:Vec<Reach>,lanes:u64,mut out:Vec<f32>) {
+ if r.kind==1 {
+  let row = r.d.view_of()[y*r.row..(y+1)*r.row]
+  for x in 0..rx.len() {
+   let q = rx[x]
+   if q.i==q.j { out[x]=(row[q.i/8]>>(7-q.i%8).to_u8()&1).to_f32(); continue }
+   let v = (row[q.i/8]>>(7-q.i%8).to_u8()&1).to_f32()*q.a+(row[q.j/8]>>(7-q.j%8).to_u8()&1).to_f32()*q.b
+   out[x]=(v+ones(row,q.i+1,q.j).to_f32())/(q.a+q.b+(q.j-q.i-1).to_f32())
+  }
+  return
+ }
+ if lanes==1 {
+  let row = r.d.view_of()[y*r.row..y*r.row+r.w]
+  for x in 0..rx.len() {
+   let q = rx[x]
+   if q.i==q.j { out[x]=row[q.i].to_f32(); continue }
+   let mid:u64 = 0
+   for c in row[q.i+1..q.j] { mid+=c.to_u64() }
+   out[x]=(row[q.i].to_f32()*q.a+row[q.j].to_f32()*q.b+mid.to_f32())/(q.a+q.b+(q.j-q.i-1).to_f32())
+  }
+  return
+ }
+ for x in 0..rx.len() {
+  let q = rx[x]
+  let a = r.at(q.i,y)
+  if q.i==q.j { for c in 0u64..4 { out[x*4+c]=(a>>(c*8).to_u32()&255).to_f32() }; continue }
+  let b = r.at(q.j,y)
+  let rb:u64 = 0
+  let ga:u64 = 0
+  if r.kind==4 { let o = y*r.w; for p in r.px.view_of()[o+q.i+1..o+q.j] { rb+=(p&0xff).to_u64()|(p>>16&0xff).to_u64()<<32; ga+=(p>>8&0xff).to_u64()|(p>>24).to_u64()<<32 } }
+  else { for i in q.i+1..q.j { let p = r.at(i,y); rb+=(p&0xff).to_u64()|(p>>16&0xff).to_u64()<<32; ga+=(p>>8&0xff).to_u64()|(p>>24).to_u64()<<32 } }
+  let k = 1.0/(q.a+q.b+(q.j-q.i-1).to_f32())
+  out[x*4]=((a&255).to_f32()*q.a+(b&255).to_f32()*q.b+(rb&0xffffffff).to_f32())*k
+  out[x*4+1]=((a>>8&255).to_f32()*q.a+(b>>8&255).to_f32()*q.b+(ga&0xffffffff).to_f32())*k
+  out[x*4+2]=((a>>16&255).to_f32()*q.a+(b>>16&255).to_f32()*q.b+(rb>>32).to_f32())*k
+  out[x*4+3]=((a>>24).to_f32()*q.a+(b>>24).to_f32()*q.b+(ga>>32).to_f32())*k
+ }
+}
+// How a picture lies on the pixels: the size it is brought to, its matrix from pixels back to itself, and whether it
+// is a plain copy.
+struct Lay { w:u64, h:u64, inv:Mat, soft:bool, plain:bool, upright:bool, box:Area }
+// The nearest whole pixel. Halves always go the same way, wherever a part of the page begins.
+fn whole_px(v:f32) -> f64 { (v.to_f64()+0.501).floor() }
+fn lay(p:Pic,m0:Mat,snap:bool) -> Lay {
+ let m = times(mat(1.0,0.0,0.0,-1.0,0.0,1.0),m0)
+ let level = (std.f64.abs(m.b)<0.001 && std.f64.abs(m.c)<0.001) || (std.f64.abs(m.a)<0.001 && std.f64.abs(m.d)<0.001)
+ let u = std.f64.hypot(m.a,m.b)
+ let v = std.f64.hypot(m.c,m.d)
+ let box = moved(Area{x0:0.0,y0:0.0,x1:1.0,y1:1.0},m)
+ if level && snap {
+  let x0 = whole_px(box.x0)
+  let y0 = whole_px(box.y0)
+  let x1 = std.f64.max(whole_px(box.x1),x0+1.0)
+  let y1 = std.f64.max(whole_px(box.y1),y0+1.0)
+  // Thinner than a pixel, a picture is a line and may not wander off.
+  if box.x1-box.x0<1.0 { x0=box.x0.to_f64().floor(); x1=x0+1.0 }
+  if box.y1-box.y0<1.0 { y0=box.y0.to_f64().floor(); y1=y0+1.0 }
+  let w = x1-x0
+  let h = y1-y0
+  let turned = std.f64.abs(m.a)<0.001
+  let q = if turned { mat(0.0,if m.b>0.0 { h } else { 0.0-h },if m.c>0.0 { w } else { 0.0-w },0.0,if m.c>0.0 { x0 } else { x1 },if m.b>0.0 { y0 } else { y1 }) } else { mat(if m.a>0.0 { w } else { 0.0-w },0.0,0.0,if m.d>0.0 { h } else { 0.0-h },if m.a>0.0 { x0 } else { x1 },if m.d>0.0 { y0 } else { y1 }) }
+  let tw = (if turned { h } else { w }).to_u64()
+  let th = (if turned { w } else { h }).to_u64()
+  let (cw,ch) = held(std.num.min(tw,std.num.max(p.w,p.vw)),std.num.min(th,std.num.max(p.h,p.vh)))
+  let same2 = cw==tw && ch==th
+  let plain = same2 && !turned && m.a>0.0 && m.d>0.0
+  return Lay{w:cw,h:ch,inv:if plain { mat(1.0,0.0,0.0,1.0,0.0-x0,0.0-y0) } else { undo(q) },soft:!same2,plain:plain,upright:true,box:Area{x0:x0.to_f32(),y0:y0.to_f32(),x1:x1.to_f32(),y1:y1.to_f32()}}
+ }
+ let (cw,ch) = held(std.num.min(std.f64.clamp(u.ceil(),1.0,1.0e6).to_u64(),std.num.max(p.w,p.vw)),std.num.min(std.f64.clamp(v.ceil(),1.0,1.0e6).to_u64(),std.num.max(p.h,p.vh)))
+ Lay{w:cw,h:ch,inv:undo(m),soft:true,plain:false,upright:false,box:box}
+}
+// No picture is brought to more than fifty million pixels, however far the page is enlarged.
+fn held(w:u64,h:u64) -> (u64,u64) {
+ let n = w.to_f64()*h.to_f64()
+ if n<=5.0e7 { return (w,h) }
+ let k = std.f64.sqrt(5.0e7/n)
+ (std.num.max((w.to_f64()*k).to_u64(),1),std.num.max((h.to_f64()*k).to_u64(),1))
+}
+struct Casts { list:Vec<Cast>, by:Map<u64,u32> }
+fn cast_key(pic:u32,w:u64,h:u64) -> u64 { pic.to_u64()<<40|(w&0xfffff)<<20|h&0xfffff }
+@derive(Copy)
+struct Wish { pic:u32, w:u64, h:u64, key:u64, y0:u64, y1:u64 }
+// The rows of a picture that a field of pixels touches, with two to spare for soft edges.
+fn rows_in(l:Lay,field:Area) -> (u64,u64) {
+ let f = meet(field,l.box)
+ let v0 = 1.0e9
+ let v1 = -1.0e9
+ for (x,y) in [(f.x0,f.y0),(f.x1,f.y0),(f.x0,f.y1),(f.x1,f.y1)] {
+  let v = py(l.inv,x.to_f64(),y.to_f64())*(if l.plain { 1.0 } else { l.h.to_f64() })
+  v0=std.f64.min(v0,v)
+  v1=std.f64.max(v1,v)
+ }
+ let last = l.h.to_f64()
+ let y0 = std.f64.clamp(v0.floor()-2.0,0.0,last-1.0).to_u64()
+ (y0,std.num.max(std.f64.clamp(v1.ceil()+2.0,0.0,last).to_u64(),y0+1))
+}
+fn wishes(a:Album,t:Tape,m:Mat,field:Area,snap:bool,mut seen:Set<u64>,mut out:Vec<Wish>,deep:u64) {
+ for o in t.ops {
+  if o.kind==PICTURE {
+   if void_of(meet(moved(o.box,m),field)) { continue }
+   let s = t.shots[o.a.to_u64()]
+   let l = lay(a.pics[s.pic.to_u64()],times(s.m,m),snap)
+   let k = cast_key(s.pic,l.w,l.h)
+   let (y0,y1) = rows_in(l,field)
+   if seen.insert(k) { out.push(Wish{pic:s.pic,w:l.w,h:l.h,key:k,y0:y0,y1:y1}) }
+   else { for i in 0..out.len() { if out[i].key==k { out[i].y0=std.num.min(out[i].y0,y0); out[i].y1=std.num.max(out[i].y1,y1) } } }
+  } else if o.kind==STAMP && deep<8 { let p = t.prints[o.a.to_u64()]; if !void_of(meet(moved(o.box,m),field)) { wishes(a,t.subs[p.sub.to_u64()],times(p.m,m),field,false,mut seen,mut out,deep+1) } }
+  if o.paint.kind==TILES && deep<8 { let q = t.tiles[o.paint.id.to_u64()]; let g2 = times(q.m,m); wishes_cell(a,t.subs[q.sub.to_u64()],q,g2,moved(o.box,m),mut seen,mut out,deep+1) }
+  if o.veil!=NO && deep<8 { wishes(a,t.subs[t.veils[o.veil.to_u64()].sub.to_u64()],m,field,true,mut seen,mut out,deep+1) }
+ }
+}
+// How many cells a shape meets. The answer has to be the same for every band, so it goes by the whole shape.
+fn cells_in(q:Tile,m:Mat,dev:Area) -> f64 { let a = moved(dev,undo(m)); ((a.x1-a.x0).to_f64()/q.dx.abs()+1.0)*((a.y1-a.y0).to_f64()/q.dy.abs()+1.0) }
+fn by_cell(q:Tile,m:Mat,many:f64) -> bool {
+ let (_,cw,ch) = cell_size(q,m)
+ let bigger = (q.box.x1-q.box.x0).to_f64()>q.dx.abs()*1.001 || (q.box.y1-q.box.y0).to_f64()>q.dy.abs()*1.001
+ (many>9.0 && cw*ch<4_000_000 && !bigger) || many>4000.0
+}
+fn wishes_cell(a:Album,t:Tape,q:Tile,m:Mat,dev:Area,mut seen:Set<u64>,mut out:Vec<Wish>,deep:u64) {
+ let any = false
+ for o in t.ops { if o.kind==PICTURE || o.kind==STAMP || o.paint.kind==TILES || o.veil!=NO { any=true } }
+ if !any { return }
+ let (cm,_,_) = cell_size(q,m)
+ let n = cells_in(q,m,dev)
+ // Close to the limit both are fetched.
+ if by_cell(q,m,n*1.01) { wishes(a,t,cm,EVERYWHERE,false,mut seen,mut out,deep) }
+ if !by_cell(q,m,n*0.99) { wishes(a,t,m,EVERYWHERE,false,mut seen,mut out,deep) }
+}
+// The pixels one pattern cell gets, and the matrix that fills them exactly.
+fn cell_size(q:Tile,m:Mat) -> (Mat,u64,u64) {
+ let w = std.f64.clamp((std.f64.hypot(m.a,m.b)*q.dx.abs()).round(),1.0,3000.0)
+ let h = std.f64.clamp((std.f64.hypot(m.c,m.d)*q.dy.abs()).round(),1.0,3000.0)
+ let sx = w/q.dx.abs()
+ let sy = h/q.dy.abs()
+ (mat(sx,0.0,0.0,sy,0.0-q.box.x0.to_f64()*sx,0.0-q.box.y0.to_f64()*sy),w.to_u64(),h.to_u64())
+}
+fn no_casts() -> Casts { Casts{list:[],by:Map.new()} }
+fn Casts.weight(c:Casts) -> u64 { let n:u64 = 0; for x in c.list { n+=x.px.len()*4 }; n }
+fn prepare(f:File,a:Album,t:Tape,m:Mat,w:u64,h:u64) -> Casts needs { std.tasks.Tasks, Pix } { let c = no_casts(); gather(f,a,t,m,w,h,mut c); c }
+fn Casts.holds(c:Casts,x:Wish) -> bool { if c.by.get_view(x.key) is .Some(i) { let q = c.list[i.to_owned().to_u64()]; q.y0<=x.y0 && q.y1>=x.y1 } else { false } }
+// Fetches what a drawing needs and `c` does not hold yet. The same page at the same size needs nothing twice.
+fn gather(f:File,a:Album,t:Tape,m:Mat,w:u64,h:u64,mut c:Casts) needs { std.tasks.Tasks, Pix } {
+ let seen:Set<u64> = Set.new()
+ let all:Vec<Wish> = []
+ wishes(a,t,m,Area{x0:0.0,y0:0.0,x1:w.to_f32(),y1:h.to_f32()},true,mut seen,mut all,0)
+ let list:Vec<Wish> = []
+ for x in all { if !c.holds(x) { list.push(x) } }
+ if list.is_empty() { return }
+ // The same picture at two sizes is unpacked twice; that is rare, and memory is dearer.
+ // A big photograph or two come first, one after another, each on all cores. Of many, every core takes its own.
+ let quick:Vec<Raw> = []
+ let k2 = Keep.new()
+ let big:u64 = 0
+ for x in list { if a.pics[x.pic.to_u64()].o is .Stream{len,..} { if len>=BIG { big+=1 } } }
+ for x in list { quick.push(if big<4 { quick_picture(f,mut k2,a,x) } else { no_raw() }) }
+ let left:Vec<u64> = []
+ for i in 0..list.len() { if quick[i].kind==0 { left.push(i) } }
+ let raws = std.tasks.par_map_dynamic(left,1) { (i:u64) -> Raw => let k = Keep.new(); let x = list[i]; unpack_picture(f,mut k,a,x.pic,x.w,x.h) }
+ let slot = Vec.filled<u64>(list.len(),NONE64)
+ for i in 0..left.len() { slot[left[i]]=i }
+ for i in 0..list.len() {
+  let r = if slot[i]==NONE64 { quick[i] } else { raws[slot[i]] }
+  let x = list[i]
+  let st = a.pics[x.pic.to_u64()].stencil
+  // A picture of which other rows were there makes room.
+  let old = if c.by.get_view(x.key) is .Some(i) { i.to_owned().to_u64() } else { NONE64 }
+  if old!=NONE64 { c.list[old]=Cast{w:1,h:1,px:[0],stencil:false,y0:0,y1:1} }
+  c.by.insert(x.key,c.list.len().to_u32())
+  if r.kind==0 || r.w==0 || r.h==0 { let grey:Vec<u32> = [if st { 0 } else { 0xffd8d8d8 }]; c.list.push(Cast{w:1,h:1,px:move grey,stencil:st,y0:0,y1:x.h}); continue }
+  let cw = std.num.min(x.w,r.w)
+  let ch = std.num.min(x.h,r.h)
+  // Asked for more than a shrunk JPEG has: it is stretched, as any picture that is too small.
+   let rx = reaches2(r.w,x.w)
+  let ry = reaches2(r.h,x.h)
+  let tx = if r.kind==4 { taps_of(rx) } else { [] }
+  let rows = std.num.max(16,8192/x.w+1)
+  let (y0,y1) = if slot[i]==NONE64 { (x.y0,x.y1) } else { (0u64,x.h) }
+  let px2 = Vec.filled<u32>(x.w*(y1-y0),0)
+  std.tasks.par_for_chunks_mut(mut px2.view_of_mut(),x.w*rows) { (j:u64,mut part:[u32]) -> () => if r.kind==4 && tx.len()==x.w { cast_colours(r,x.w,tx,ry,y0+j*rows,mut part) } else { cast_rows(r,x.w,x.h,rx,ry,y0+j*rows,mut part) } }
+  let _ = cw
+  let _ = ch
+  c.list.push(Cast{w:x.w,h:x.h,px:move px2,stencil:st,y0:y0,y1:y1})
+ }
+}
+fn reaches2(n:u64,to:u64) -> Vec<Reach> { if to<=n { return reaches(n,to) }; let out:Vec<Reach> = []; for x in 0..to { let i = std.num.min(x*n/to,n-1); out.push(Reach{i:i,j:i,a:1.0,b:0.0}) }; out }

@@ -1,0 +1,788 @@
+namespace engine
+// Reads a content stream and writes a tape.
+@derive(Copy)
+struct Stage {
+ m:Mat, clip:u32, fs:u32, ss:u32, fill:Paint, line:Paint, fa:f32, sa:f32, blend:u8, veil:u32,
+ lw:f64, cap:u8, join:u8, miter:f64, d0:u32, d1:u32, phase:f32,
+ font:u32, size:f64, tc:f64, tw:f64, th:f64, tl:f64, rise:f64, mode:u8,
+}
+struct World { shelf:Shelf, album:Album, hidden:Set<u32>, budget:u64, cells:Map<u64,u32> }
+fn World.new() -> World { World{shelf:Shelf.new(),album:Album.new(),hidden:Set.new(),budget:0,cells:Map.new()} }
+fn opening(m:Mat) -> Stage {
+ Stage{m:m,clip:0,fs:0,ss:0,fill:solid(0xff000000),line:solid(0xff000000),fa:1.0,sa:1.0,blend:0,veil:NO,lw:1.0,cap:0,join:0,miter:10.0,d0:0,d1:0,phase:0.0,font:0,size:1.0,tc:0.0,tw:0.0,th:1.0,tl:0.0,rise:0.0,mode:0}
+}
+const BLENDS:[str;16] = ["Normal","Multiply","Screen","Overlay","Darken","Lighten","ColorDodge","ColorBurn","HardLight","SoftLight","Difference","Exclusion","Hue","Saturation","Color","Luminosity"]
+fn blend_of(o:Obj) -> u8 { if o is .Name(n) { for i in 0u64..16 { if BLENDS[i]==n { return i.to_u8() } } } else if o is .List(l) { for x in l { for i in 0u64..16 { if is_name(x,BLENDS[i]) { return i.to_u8() } } } }; 0 }
+// What the reader has turned off, or the author.
+fn hidden_layers(f:File,mut k:Keep) -> Set<u32> {
+ let out:Set<u32> = Set.new()
+ let root = f.dict(mut k,f.trailer,"Root")
+ let oc = f.dict(mut k,root,"OCProperties")
+ if oc.keys.len()<2 { return out }
+ let d = f.dict(mut k,oc,"D")
+ if f.name(mut k,d,"BaseState")=="OFF" { if f.val(mut k,oc,"OCGs") is .List(l) { for x in l { let _ = out.insert(ref_of(x)) } }; if f.val(mut k,d,"ON") is .List(l) { for x in l { let _ = out.remove(ref_of(x)) } } }
+ if f.val(mut k,d,"OFF") is .List(l) { for x in l { let _ = out.insert(ref_of(x)) } }
+ out
+}
+fn unseen(f:File,mut k:Keep,w:World,o:Obj) -> bool {
+ if w.hidden.len()==0 { return false }
+ let n = ref_of(o)
+ if n>0 && w.hidden.contains(n) { return true }
+ let d = dict_of(f.real(mut k,o))
+ if !is_name(d.raw("Type"),"OCMD") { return false }
+ let g2 = d.raw("OCGs").to_owned()
+ let l:Vec<u32> = []
+ if g2 is .Ref{n:m,..} { let r = f.real(mut k,g2); if r is .List(x) { for y in x { l.push(ref_of(y)) } } else { l.push(m) } } else if g2 is .List(x) { for y in x { l.push(ref_of(y)) } }
+ if l.is_empty() { return false }
+ let off:u64 = 0
+ for x in l { if w.hidden.contains(x) { off+=1 } }
+ let p = f.name(mut k,d,"P")
+ if p=="AllOn" { off>0 } else if p=="AnyOff" { off==0 } else if p=="AllOff" { off<l.len() } else { off==l.len() }
+}
+struct Names { res:Dict, fonts:Dict, fl:Vec<str>, fi:Vec<u32>, xo:Dict, gs:Dict, spaces:Vec<Space>, sl:Vec<str>, si:Vec<u32>, got:bool }
+fn names_of(f:File,mut k:Keep,res:Dict) -> Names {
+ let sp:Vec<Space> = [Space.Gray,Space.Rgb,Space.Cmyk]
+ Names{fonts:f.dict(mut k,res,"Font"),fl:[],fi:[],xo:f.dict(mut k,res,"XObject"),gs:f.dict(mut k,res,"ExtGState"),spaces:move sp,sl:[],si:[],got:false,res:res.clone()}
+}
+fn space_id(f:File,mut k:Keep,mut n:Names,name:str) -> u32 {
+ if name=="DeviceGray" { return 0 }
+ if name=="DeviceRGB" { return 1 }
+ if name=="DeviceCMYK" { return 2 }
+ for i in 0..n.sl.len() { if n.sl[i]==name { return n.si[i] } }
+ let s = read_space(f,mut k,n.res,named(name),0)
+ n.spaces.push(move s)
+ let i = (n.spaces.len()-1).to_u32()
+ n.sl.push(name.clone())
+ n.si.push(i)
+ i
+}
+fn emit(mut t:Tape,s:Stage,kind:u8,paint:Paint,alpha:f32,a:u32,b:u32,even:bool,box:Area) {
+ let c = t.clips[s.clip.to_u64()].box
+ let r = meet(box,c)
+ if void_of(r) || alpha<=0.0 { return }
+ t.ops.push(Op{kind:kind,blend:s.blend,even:even,paint:paint,alpha:alpha,clip:s.clip,veil:s.veil,a:a,b:b,box:r})
+}
+fn grown(b:Area,by:f32) -> Area { Area{x0:b.x0-by,y0:b.y0-by,x1:b.x1+by,y1:b.y1+by} }
+fn nib_of(mut t:Tape,s:Stage) -> u32 {
+ let n = Nib{wide:s.lw.to_f32(),cap:s.cap,join:s.join,miter:s.miter.to_f32(),d0:s.d0,d1:s.d1,phase:s.phase,a:s.m.a.to_f32(),b:s.m.b.to_f32(),c:s.m.c.to_f32(),d:s.m.d.to_f32()}
+ let l = t.nibs.len()
+ if l>0 { let p = t.nibs[l-1]; if p.wide==n.wide && p.cap==n.cap && p.join==n.join && p.miter==n.miter && p.d0==n.d0 && p.d1==n.d1 && p.phase==n.phase && p.a==n.a && p.b==n.b && p.c==n.c && p.d==n.d { return (l-1).to_u32() } }
+ t.nibs.push(n)
+ l.to_u32()
+}
+fn stroke_way(mut t:Tape,s:Stage,way:u32) {
+ let n = nib_of(mut t,s)
+ let reach = (s.lw*std.f64.max(std.f64.hypot(s.m.a,s.m.b),std.f64.hypot(s.m.c,s.m.d))*0.5*(if s.join==0 { std.f64.clamp(s.miter,1.5,12.0) } else { 1.5 })).to_f32()+1.0
+ emit(mut t,s,STROKE,s.line,s.sa,way,n,false,grown(t.ways[way.to_u64()].box,reach))
+}
+fn color_of(space:Space,nums:Vec<f64>) -> u32 { ink(space,nums) }
+// One content stream. `m` in the stage is where its space lies on the page, and patterns are laid out from there.
+fn play(f:File,mut k:Keep,mut w:World,mut t:Tape,d:[u8],res:Dict,first:Stage,tinted0:bool,deep:u64) needs { std.sys.Fs } {
+ if deep>24 { return }
+ let s = first
+ let base = first.m
+ let saved:Vec<Stage> = []
+ let n = names_of(f,mut k,res)
+ let nums:Vec<f64> = []
+ let args:Vec<Obj> = []
+ let tinted = tinted0
+ let i:u64 = 0
+ // Where the path under construction begins. Letters and drawings inside put paths of their own on the tape.
+ let open = false
+ let v0 = t.verbs.len()
+ let p0 = t.pts.len()
+ let cx:f64 = 0.0
+ let cy:f64 = 0.0
+ let sx:f64 = 0.0
+ let sy:f64 = 0.0
+ let cut_next:u8 = 0
+ let tm = SAME
+ let lm = SAME
+ let marks:Vec<bool> = []
+ let dark:u64 = 0
+ let end = d.len()
+ let clip_way:Vec<(u64,u64)> = []
+ let tv0:u64 = 0
+ while true {
+  while i<end && is_space(d[i]) { i+=1 }
+  if i>=end { break }
+  let c = d[i]
+  if is_digit(c) || c=='-' || c=='.' || c=='+' { let b4 = i; let v = read_num(d,mut i); if i==b4 { i+=1 }; if nums.len()<256 { nums.push(v) }; continue }
+  if !is_plain(c) {
+   if c=='%' { skip_space(d,mut i); continue }
+   let o = read_obj(d,mut i,0,false)
+   if o is .Word(_) || o is .End { continue }
+   if args.len()<64 { args.push(move o) }
+   continue
+  }
+  let from = i
+  let op:u32 = 0
+  while i<end && is_plain(d[i]) { if i-from<4 { op|=d[i].to_u32()<<((i-from)*8).to_u32() }; i+=1 }
+  let len = i-from
+  if len>3 {
+   if len==4 && has(d,from,"true") { args.push(.Flag(true)); continue }
+   if len==5 && has(d,from,"false") { args.push(.Flag(false)); continue }
+   if len==4 && has(d,from,"null") { args.push(.Null); continue }
+   // Operators run together, as in "0 0 mQ", are rare; an unknown word is skipped with what stood before it.
+   nums.clear()
+   args.clear()
+   continue
+  }
+  w.budget+=1
+  if w.budget>40_000_000 { return }
+  let q = nums.len()
+  match op {
+   O_m if q>=2 => { if !open { open=true; v0=t.verbs.len(); p0=t.pts.len() }; let x = nums[q-2]; let y = nums[q-1]; t.verbs.push(MOVE); t.pts.push(px(s.m,x,y).to_f32()); t.pts.push(py(s.m,x,y).to_f32()); cx=x; cy=y; sx=x; sy=y },
+   O_l if q>=2 => { let x = nums[q-2]; let y = nums[q-1]; t.verbs.push(if open { LINE } else { MOVE }); if !open { open=true; v0=t.verbs.len()-1; p0=t.pts.len() }; t.pts.push(px(s.m,x,y).to_f32()); t.pts.push(py(s.m,x,y).to_f32()); cx=x; cy=y },
+   O_c | O_v | O_y if q>=4 => {
+    let (a,b,c2,e,x,y) = if op==O_c && q>=6 { (nums[q-6],nums[q-5],nums[q-4],nums[q-3],nums[q-2],nums[q-1]) } else if op==O_v { (cx,cy,nums[q-4],nums[q-3],nums[q-2],nums[q-1]) } else { (nums[q-4],nums[q-3],nums[q-2],nums[q-1],nums[q-2],nums[q-1]) }
+    if !open { open=true; v0=t.verbs.len(); p0=t.pts.len(); t.verbs.push(MOVE); t.pts.push(px(s.m,a,b).to_f32()); t.pts.push(py(s.m,a,b).to_f32()) }
+    t.verbs.push(CURVE)
+    t.pts.push(px(s.m,a,b).to_f32())
+    t.pts.push(py(s.m,a,b).to_f32())
+    t.pts.push(px(s.m,c2,e).to_f32())
+    t.pts.push(py(s.m,c2,e).to_f32())
+    t.pts.push(px(s.m,x,y).to_f32())
+    t.pts.push(py(s.m,x,y).to_f32())
+    cx=x
+    cy=y
+   },
+   O_h => { if open { t.verbs.push(CLOSE) }; cx=sx; cy=sy },
+   O_re if q>=4 => {
+    let x = nums[q-4]
+    let y = nums[q-3]
+    let ww = nums[q-2]
+    let hh = nums[q-1]
+    if !open { open=true; v0=t.verbs.len(); p0=t.pts.len() }
+    t.verbs.push(MOVE)
+    t.verbs.push(LINE)
+    t.verbs.push(LINE)
+    t.verbs.push(LINE)
+    t.verbs.push(CLOSE)
+    for (a,b) in [(x,y),(x+ww,y),(x+ww,y+hh),(x,y+hh)] { t.pts.push(px(s.m,a,b).to_f32()); t.pts.push(py(s.m,a,b).to_f32()) }
+    cx=x
+    cy=y
+    sx=x
+    sy=y
+   },
+   O_W => { cut_next=1 },
+   O_Wx => { cut_next=2 },
+   O_n | O_f | O_F | O_fx | O_S | O_s | O_B | O_Bx | O_b | O_bx => {
+    if op==O_s || op==O_b || op==O_bx { if open { t.verbs.push(CLOSE) } }
+    let any = open
+    let used = false
+    if any && (op!=O_n || cut_next>0) {
+     // Points a hostile file sends to infinity would only cost time.
+     for z in p0..t.pts.len() { let v = t.pts[z]; if !(v> -1.0e7 && v<1.0e7) { t.pts[z]=if v>0.0 { 1.0e7 } else if v<0.0 { -1.0e7 } else { 0.0 } } }
+     let way = t.way(v0,p0)
+     used=true
+     if op!=O_n && dark==0 {
+      if op==O_f || op==O_F || op==O_fx || op==O_B || op==O_Bx || op==O_b || op==O_bx { emit(mut t,s,FILL,s.fill,s.fa,way,0,op==O_fx || op==O_Bx || op==O_bx,t.ways[way.to_u64()].box) }
+      if op==O_S || op==O_s || op==O_B || op==O_Bx || op==O_b || op==O_bx { stroke_way(mut t,s,way) }
+     }
+     if cut_next>0 { s.clip=t.clip(s.clip,way,cut_next==2) }
+    } else if cut_next>0 && !any { t.clips.push(Clip{up:s.clip,way:NO,even:false,hard:false,box:NOWHERE,use0:0,use1:0}); s.clip=(t.clips.len()-1).to_u32() }
+    if any && !used { t.verbs.truncate(v0); t.pts.truncate(p0) }
+    open=false
+    cut_next=0
+   },
+   O_q => { if saved.len()<4096 { saved.push(s) } },
+   O_Q => { if saved.try_pop() is .Some(x) { s=x } },
+   O_cm if q>=6 => { s.m=times(mat(nums[q-6],nums[q-5],nums[q-4],nums[q-3],nums[q-2],nums[q-1]),s.m) },
+   O_w if q>=1 => { s.lw=nums[q-1].abs() },
+   O_J if q>=1 => { s.cap=std.f64.clamp(nums[q-1],0.0,2.0).to_u8() },
+   O_j if q>=1 => { s.join=std.f64.clamp(nums[q-1],0.0,2.0).to_u8() },
+   O_M if q>=1 => { s.miter=std.f64.max(nums[q-1],1.0) },
+   O_d => { if args.len()>0 { if args[args.len()-1] is .List(l) { set_dash(mut t,mut s,numbers(l),if q>0 { nums[q-1] } else { 0.0 }) } } },
+   O_g | O_G | O_rg | O_RG | O_k | O_K => {
+    if !tinted {
+     let sid:u32 = if op==O_g || op==O_G { 0 } else if op==O_rg || op==O_RG { 1 } else { 2 }
+     let p = solid(ink(n.spaces[sid.to_u64()],nums))
+     if op==O_g || op==O_rg || op==O_k { s.fs=sid; s.fill=p } else { s.ss=sid; s.line=p }
+    }
+   },
+   O_cs | O_CS => { if args.len()>0 && !tinted { let id = space_id(f,mut k,mut n,name_of(args[args.len()-1])); let sp = n.spaces[id.to_u64()].clone(); let p = solid(ink(sp,first_color(sp))); if op==O_cs { s.fs=id; s.fill=p } else { s.ss=id; s.line=p } } },
+   O_sc | O_scn | O_SC | O_SCN => {
+    if !tinted {
+     let low = op==O_sc || op==O_scn
+     let sp = n.spaces[(if low { s.fs } else { s.ss }).to_u64()].clone()
+     let p = if args.len()>0 && args[args.len()-1] is .Name(_) {
+      let under = if sp is .Pattern(b) { ink(b.view().to_owned(),nums) } else { 0xff000000 }
+      pattern(f,mut k,mut w,mut t,n.res,name_of(args[args.len()-1]),base,under,deep)
+     } else { solid(ink(sp,nums)) }
+     if low { s.fill=p } else { s.line=p }
+    }
+   },
+   O_sh => { if args.len()>0 && dark==0 { let sd = f.dict(mut k,n.res,"Shading"); let id = shading(f,mut k,mut t,n.res,sd.raw(name_of(args[args.len()-1])),s.m); if id!=NO { emit(mut t,s,SHADE_OP,Paint{kind:SHADES,rgb:0,id:id},s.fa,id,0,false,EVERYWHERE) } } },
+   O_gs => { if args.len()>0 { let nm = name_of(args[args.len()-1]); let e = dict_of(f.real(mut k,n.gs.raw(nm))); ext_state(f,mut k,mut w,mut t,n.res,e,mut s,deep) } },
+   O_Do => {
+    open=false
+    if args.len()>0 && dark==0 {
+     let r = n.xo.raw(name_of(args[args.len()-1])).to_owned()
+     let o = f.real(mut k,r)
+     if o is .Stream{d:xd,..} {
+      let skip = xd.has("OC") && unseen(f,mut k,w,xd.raw("OC"))
+      if !skip {
+       let st = f.name(mut k,xd,"Subtype")
+       if st=="Image" { let id = picture(f,mut k,mut w.album,n.res,o,ref_of(r),0); if id!=NO { place_picture(mut t,w,s,id) } }
+       else if st=="Form" || xd.has("BBox") { form(f,mut k,mut w,mut t,o,n.res,s,tinted,deep) }
+      }
+     }
+    }
+   },
+   O_BI => { open=false; inline_picture(f,mut k,mut w,mut t,n.res,d,mut i,s,dark==0) },
+   O_BT => { tm=SAME; lm=SAME; clip_way.clear(); tv0=t.uses.len() },
+   O_ET => { open=false; if s.mode>=4 && t.uses.len()>tv0 { letters_clip(mut t,w,mut s,tv0) } },
+   O_Tc if q>=1 => { s.tc=nums[q-1] },
+   O_Tw if q>=1 => { s.tw=nums[q-1] },
+   O_Tz if q>=1 => { s.th=nums[q-1]/100.0 },
+   O_TL if q>=1 => { s.tl=nums[q-1] },
+   O_Ts if q>=1 => { s.rise=nums[q-1] },
+   O_Tr if q>=1 => { s.mode=std.f64.clamp(nums[q-1],0.0,7.0).to_u8() },
+   O_Tf => {
+    if q>=1 { s.size=nums[q-1] }
+    if args.len()>0 {
+     let nm = name_of(args[args.len()-1])
+     let id = NO
+     for z in 0..n.fl.len() { if n.fl[z]==nm { id=n.fi[z] } }
+     if id==NO { id=font_for(f,mut k,mut w.shelf,n.fonts.raw(nm)); n.fl.push(nm.clone()); n.fi.push(id) }
+     s.font=id
+    }
+   },
+   O_Td if q>=2 => { lm=times(mat(1.0,0.0,0.0,1.0,nums[q-2],nums[q-1]),lm); tm=lm },
+   O_TD if q>=2 => { s.tl=0.0-nums[q-1]; lm=times(mat(1.0,0.0,0.0,1.0,nums[q-2],nums[q-1]),lm); tm=lm },
+   O_Tm if q>=6 => { lm=mat(nums[q-6],nums[q-5],nums[q-4],nums[q-3],nums[q-2],nums[q-1]); tm=lm },
+   O_Tx => { lm=times(mat(1.0,0.0,0.0,1.0,0.0,0.0-s.tl),lm); tm=lm },
+   O_Tj | O_quote | O_quotes | O_TJ => {
+    open=false
+    if op==O_quotes && q>=2 { s.tw=nums[q-2]; s.tc=nums[q-1] }
+    if op==O_quote || op==O_quotes { lm=times(mat(1.0,0.0,0.0,1.0,0.0,0.0-s.tl),lm); tm=lm }
+    if args.len()>0 {
+     let a = std.mem.take(mut args)
+     let last = a.len()-1
+     let u0 = t.uses.len()
+     if a[last] is .Text(b) { show(f,mut k,mut w,mut t,s,b,mut tm,tinted,dark>0,deep) }
+     else if a[last] is .List(l) {
+      let tall = w.shelf.fonts[s.font.to_u64()].cmap.upright && w.shelf.fonts[s.font.to_u64()].kind==1
+      for x in l { if x is .Text(b) { show(f,mut k,mut w,mut t,s,b,mut tm,tinted,dark>0,deep) } else if x is .Num(v) { let j = 0.0-v/1000.0*s.size; tm=if tall { times(mat(1.0,0.0,0.0,1.0,0.0,j),tm) } else { times(mat(1.0,0.0,0.0,1.0,j*s.th,0.0),tm) } } }
+     }
+     if dark==0 { ink_letters(mut t,w,s,u0) }
+    }
+   },
+   O_BDC | O_BMC => {
+    let off = false
+    if op==O_BDC && args.len()>=2 { if is_name(args[args.len()-2],"OC") { if args[args.len()-1] is .Name(p) { let pr = f.dict(mut k,n.res,"Properties"); off=unseen(f,mut k,w,pr.raw(p)) } } }
+    marks.push(off)
+    if off { dark+=1 }
+   },
+   O_EMC => { if marks.try_pop() is .Some(x) { if x { dark-=1 } } },
+   O_d1 => { tinted=true },
+   _ => {},
+  }
+  nums.clear()
+  args.clear()
+ }
+ if open { t.verbs.truncate(v0); t.pts.truncate(p0) }
+}
+fn set_dash(mut t:Tape,mut s:Stage,v:Vec<f64>,phase:f64) {
+ let sum:f64 = 0.0
+ for x in v { sum+=std.f64.max(x,0.0) }
+ s.phase=phase.to_f32()
+ s.d0=t.dashes.len().to_u32()
+ if sum>1e-6 && v.len()<64 { for x in v { t.dashes.push(std.f64.max(x,0.0).to_f32()) }; if v.len()%2==1 { for x in v { t.dashes.push(std.f64.max(x,0.0).to_f32()) } } }
+ s.d1=t.dashes.len().to_u32()
+}
+fn ext_state(f:File,mut k:Keep,mut w:World,mut t:Tape,res:Dict,e:Dict,mut s:Stage,deep:u64) needs { std.sys.Fs } {
+ for i in 1..e.keys.len() {
+  let v = f.real(mut k,e.vals[i])
+  let key:view str = e.keys[i]
+  if key=="LW" { s.lw=num_of(v,1.0) } else if key=="LC" { s.cap=std.f64.clamp(num_of(v),0.0,2.0).to_u8() } else if key=="LJ" { s.join=std.f64.clamp(num_of(v),0.0,2.0).to_u8() } else if key=="ML" { s.miter=std.f64.max(num_of(v,10.0),1.0) }
+  else if key=="D" { if v is .List(l) { if l.len()>=1 { let arr = numbers(f.items(mut k,l[0])); set_dash(mut t,mut s,arr,if l.len()>1 { num_of(l[1]) } else { 0.0 }) } } }
+  else if key=="ca" { s.fa=std.f64.clamp(num_of(v,1.0),0.0,1.0).to_f32() } else if key=="CA" { s.sa=std.f64.clamp(num_of(v,1.0),0.0,1.0).to_f32() }
+  else if key=="BM" { s.blend=blend_of(v) }
+  else if key=="Font" { if v is .List(l) { if l.len()>=2 { s.font=font_for(f,mut k,mut w.shelf,l[0]); s.size=num_of(l[1],1.0) } } }
+  else if key=="SMask" { if v is .Dict(m) { s.veil=veil(f,mut k,mut w,mut t,res,m,s,deep) } else { s.veil=NO } }
+ }
+}
+fn veil(f:File,mut k:Keep,mut w:World,mut t:Tape,res:Dict,m:Dict,s:Stage,deep:u64) -> u32 needs { std.sys.Fs } {
+ let g2 = f.val(mut k,m,"G")
+ let .Stream{d:gd,..} = g2 else { return NO }
+ let lum = f.name(mut k,m,"S")=="Luminosity"
+ let sub = Tape.new()
+ let st = opening(s.m)
+ form(f,mut k,mut w,mut sub,g2,res,st,false,deep+1)
+ let back:u32 = 0xff000000
+ if lum && m.has("BC") { let gr = f.dict(mut k,gd,"Group"); let sp = if gr.has("CS") { read_space(f,mut k,res,gr.raw("CS"),0) } else { Space.Gray }; back=ink(sp,f.nums(mut k,m,"BC")) }
+ let map:Vec<u8> = []
+ if m.has("TR") && !is_name(m.raw("TR"),"Identity") { let fn2 = read_func(f,mut k,m.raw("TR"),0); for i in 0u64..256 { let one:Vec<f64> = [i.to_f64()/255.0]; map.push(byte_of(g(run_func(fn2,one),0)).to_u8()) } }
+ t.subs.push(move sub)
+ t.veils.push(Veil{sub:(t.subs.len()-1).to_u32(),lum:lum,back:back,map:move map})
+ (t.veils.len()-1).to_u32()
+}
+fn matrix_of(f:File,mut k:Keep,d:Dict,key:str) -> Mat { let v = f.nums(mut k,d,key); if v.len()>=6 { mat(v[0],v[1],v[2],v[3],v[4],v[5]) } else { SAME } }
+fn clip_box(mut t:Tape,mut s:Stage,b:Area) {
+ let v0 = t.verbs.len()
+ let p0 = t.pts.len()
+ for v in [MOVE,LINE,LINE,LINE,CLOSE] { t.verbs.push(v) }
+ for (x,y) in [(b.x0,b.y0),(b.x1,b.y0),(b.x1,b.y1),(b.x0,b.y1)] { t.pts.push(px(s.m,x.to_f64(),y.to_f64()).to_f32()); t.pts.push(py(s.m,x.to_f64(),y.to_f64()).to_f32()) }
+ let w = t.way(v0,p0)
+ s.clip=t.clip(s.clip,w,false)
+}
+fn form(f:File,mut k:Keep,mut w:World,mut t:Tape,o:Obj,res:Dict,s0:Stage,tinted:bool,deep:u64) needs { std.sys.Fs } {
+ let .Stream{d,..} = o else { return }
+ if deep>24 { return }
+ let s = s0
+ s.m=times(matrix_of(f,mut k,d,"Matrix"),s.m)
+ if box_of(f,mut k,d,"BBox") is .Some(b) { clip_box(mut t,mut s,b) } else if d.has("BBox") { return }
+ let own = f.val(mut k,d,"Resources")
+ let r = if own is .Dict(x) { x.clone() } else { res.clone() }
+ let gr = f.dict(mut k,d,"Group")
+ let group = is_name(f.val(mut k,gr,"S"),"Transparency") || gr.keys.len()>1
+ let needed = group && (s.fa<1.0 || s.blend!=0 || s.veil!=NO)
+ let alone = group && f.val(mut k,gr,"I") is .Flag(true)
+ let at0 = t.ops.len()
+ if needed || alone {
+  t.ops.push(Op{kind:if needed { PUSH } else { SKIP },blend:s.blend,even:false,paint:solid(0),alpha:s.fa,clip:s.clip,veil:s.veil,a:0,b:0,box:t.clips[s.clip.to_u64()].box})
+  s.fa=1.0
+  s.sa=1.0
+  s.blend=0
+  s.veil=NO
+ }
+ let data = f.data(mut k,o)
+ let sub0 = t.subs.len()
+ play(f,mut k,mut w,mut t,data,r,s,tinted,deep+1)
+ if needed || alone {
+  // A group that stands alone only differs from no group at all when something in it mixes with what is below.
+  if !needed { for j in at0+1..t.ops.len() { if t.ops[j].blend!=0 { t.ops[at0].kind=PUSH; break } } }
+  if t.ops[at0].kind==PUSH { let u = t.ops[at0]; t.ops.push(Op{kind:POP,..u}) }
+ }
+ let _ = sub0
+}
+fn place_picture(mut t:Tape,w:World,s:Stage,id:u32) {
+ t.shots.push(Shot{pic:id,m:s.m})
+ let b = moved(Area{x0:0.0,y0:0.0,x1:1.0,y1:1.0},s.m)
+ let _ = w.album.pics.len()
+ emit(mut t,s,PICTURE,s.fill,s.fa,(t.shots.len()-1).to_u32(),0,false,b)
+}
+fn inline_picture(f:File,mut k:Keep,mut w:World,mut t:Tape,res:Dict,d:[u8],mut i:u64,s:Stage,seen:bool) {
+ let x = Dict.new()
+ while i<d.len() {
+  skip_space(d,mut i)
+  if at(d,i)!='/' { let o = read_obj(d,mut i,0,false); if o is .End { return }; if is_word(o,"ID") { break }; continue }
+  i+=1
+  let key = read_name(d,mut i)
+  let v = read_obj(d,mut i,0,false)
+  if is_word(v,"ID") { break }
+  x.put(key,move v)
+ }
+ if is_space(at(d,i)) { i+=1 }
+ let p = describe(f,mut k,res,x)
+ let filters = f.val2(mut k,x,"Filter","F")
+ let raw_len = std.u64.MAX
+ if p.w>200_000 || p.h>200_000 { p.w=0; p.h=0 }
+ if filters is .Null { let row = (p.w*parts_of(p.space)*std.num.clamp(p.bits,1,16)+7)/8; raw_len=row*p.h }
+ i=std.num.min(i,d.len())
+ // The end is an EI on its own, followed by something that looks like more content.
+ let e = if raw_len<d.len() && i+raw_len<=d.len() { i+raw_len } else { i }
+ let from = i
+ while true {
+  e=find(d,e,d.len(),"EI")
+  if e>=d.len() { break }
+  if (e==from || is_space(d[e-1]) || raw_len!=std.u64.MAX) && (e+2>=d.len() || is_space(d[e+2])) {
+   let fine = true
+   for z in e+2..std.num.min(e+12,d.len()) { let c = d[z]; if c>126 || (c<32 && !is_space(c)) { fine=false } }
+   if fine { break }
+  }
+  e+=2
+ }
+ let body = cut(d,from,e-from)
+ i=std.num.min(e+2,d.len())
+ if !seen || p.w==0 || p.h==0 || p.w*p.h>100_000_000 { return }
+ p.own=body.to_vec()
+ p.o=.Stream{d:move x,from:0,len:0,num:0,gen:0}
+ w.album.pics.push(move p)
+ place_picture(mut t,w,s,(w.album.pics.len()-1).to_u32())
+}
+fn is_word(o:Obj,s:str) -> bool { if o is .Word(w) { w==s } else { false } }
+priv fn show(f:File,mut k:Keep,mut w:World,mut t:Tape,s:Stage,b:[u8],mut tm:Mat,tinted:bool,dark:bool,deep:u64) needs { std.sys.Fs } {
+ let fi = s.font.to_u64()
+ let kind = w.shelf.fonts[fi].kind
+ let tall = kind==1 && w.shelf.fonts[fi].cmap.upright
+ let i:u64 = 0
+ while i<b.len() {
+  let code = b[i].to_u32()
+  let n:u64 = 1
+  let cid = code
+  if kind==1 { let (c,m) = w.shelf.fonts[fi].cmap.next(b,i); code=c; n=m; cid=w.shelf.fonts[fi].cmap.find(c,m.to_u32()) }
+  i+=n
+  let wide = w.shelf.fonts[fi].width(cid).to_f64()
+  if kind==3 { wide=wide*w.shelf.fonts[fi].m.a }
+  let place = times(mat(s.size*s.th,0.0,0.0,s.size,0.0,s.rise),times(tm,s.m))
+  let dx = 0.0
+  let dy = 0.0
+  let extra = s.tc+(if n==1 && code==32 { s.tw } else { 0.0 })
+  if tall { let v = w.shelf.fonts[fi].tall(cid); place=times(mat(1.0,0.0,0.0,1.0,0.0-v.vx.to_f64(),0.0-v.vy.to_f64()),place); dy=v.w1.to_f64()*s.size+extra } else { dx=(wide*s.size+extra)*s.th }
+  if kind==3 { if !dark && s.mode!=3 { type3(f,mut k,mut w,mut t,s,fi,code,place,tinted,deep) } }
+  else {
+   let g2 = w.shelf.fonts[fi].gid(cid)
+   let form2 = w.shelf.fonts[fi].form(g2)
+   if form2>0 {
+    let e = place
+    let lent = w.shelf.fonts[fi].lent
+    if lent {
+     // A lent font has its own widths; squeeze the letter into the room the page left for it.
+     let own = w.shelf.fonts[fi].prog.advance(g2)
+     if own>0.0 && wide>0.0 && !tall && wide<own*0.98 { e=times(mat(std.f64.max(wide/own,0.4),0.0,0.0,1.0,0.0,0.0),e) }
+     if w.shelf.fonts[fi].slant { e=times(mat(1.0,0.0,0.21,1.0,0.0,0.0),e) }
+    }
+    t.uses.push(Use{font:s.font,form:form2-1,a:e.a.to_f32(),b:e.b.to_f32(),c:e.c.to_f32(),d:e.d.to_f32(),e:e.e.to_f32(),f:e.f.to_f32()})
+   }
+  }
+  // What it reads as, for selecting and searching.
+  let word = w.shelf.fonts[fi].text(code)
+  let was = tm
+  tm=times(mat(1.0,0.0,0.0,1.0,dx,dy),tm)
+  let t0 = t.text.len().to_u32()
+  t.text.push_str(word)
+  let z = times(mat(1.0,0.0,0.0,1.0,0.0,s.rise),times(was,s.m))
+  let z2 = times(mat(1.0,0.0,0.0,1.0,0.0,s.rise),times(tm,s.m))
+  let rise = if kind==3 { 0.75 } else { w.shelf.fonts[fi].rise }
+  let fall = if kind==3 { -0.25 } else { w.shelf.fonts[fi].fall }
+  t.letters.push(Letter{x:z.e.to_f32(),y:z.f.to_f32(),ax:(z2.e-z.e).to_f32(),ay:(z2.f-z.f).to_f32(),ux:(s.size*z.c).to_f32(),uy:(s.size*z.d).to_f32(),rise:rise,fall:fall,t0:t0,t1:t.text.len().to_u32()})
+ }
+}
+// The letters since `u0`, painted the way the state says.
+fn ink_letters(mut t:Tape,w:World,s:Stage,u0:u64) {
+ let u1 = t.uses.len()
+ if u1<=u0 || s.mode==3 || s.mode==7 { return }
+ let box = NOWHERE
+ for i in u0..u1 { let u = t.uses[i]; let b = w.shelf.fonts[u.font.to_u64()].forms[u.form.to_u64()].box; box=cover(box,moved(b,mat(u.a.to_f64(),u.b.to_f64(),u.c.to_f64(),u.d.to_f64(),u.e.to_f64(),u.f.to_f64()))) }
+ if s.mode==0 || s.mode==2 || s.mode==4 || s.mode==6 {
+  // Words painted alike become one long word.
+  let l = t.ops.len()
+  if l>0 && s.fa==1.0 {
+   let p = t.ops[l-1]
+   if p.kind==GLYPHS_OP && p.b.to_u64()==u0 && p.clip==s.clip && p.veil==s.veil && p.blend==s.blend && p.alpha==1.0 && p.paint.kind==s.fill.kind && p.paint.rgb==s.fill.rgb && p.paint.id==s.fill.id && s.mode==0 {
+    t.ops[l-1].b=u1.to_u32()
+    t.ops[l-1].box=cover(p.box,meet(box,t.clips[s.clip.to_u64()].box))
+    return
+   }
+  }
+  emit(mut t,s,GLYPHS_OP,s.fill,s.fa,u0.to_u32(),u1.to_u32(),false,box)
+ }
+ if s.mode==1 || s.mode==2 || s.mode==5 || s.mode==6 { for i in u0..u1 { let way = traced(mut t,w,i); stroke_way(mut t,s,way) } }
+}
+fn traced(mut t:Tape,w:World,i:u64) -> u32 {
+ let u = t.uses[i]
+ let v0 = t.verbs.len()
+ let p0 = t.pts.len()
+ let fo = w.shelf.fonts[u.font.to_u64()].forms[u.form.to_u64()]
+ let p = fo.p0.to_u64()
+ let q:u64 = 0
+ for v in fo.v0.to_u64()..fo.v1.to_u64() {
+  let k = w.shelf.fonts[u.font.to_u64()].verbs[v]
+  t.verbs.push(k)
+  let n:u64 = if k==CLOSE { 0 } else if k==CURVE { 3 } else if k==QUAD { 2 } else { 1 }
+  for _ in 0..n { let x = w.shelf.fonts[u.font.to_u64()].pts[p+q]; let y = w.shelf.fonts[u.font.to_u64()].pts[p+q+1]; q+=2; t.pts.push(u.a*x+u.c*y+u.e); t.pts.push(u.b*x+u.d*y+u.f) }
+ }
+ t.way(v0,p0)
+}
+fn letters_clip(mut t:Tape,w:World,mut s:Stage,u0:u64) {
+ let v0 = t.verbs.len()
+ let p0 = t.pts.len()
+ let u1 = t.uses.len()
+ for i in u0..u1 { let _ = traced(mut t,w,i) }
+ let way = t.way(v0,p0)
+ let u = t.clips[s.clip.to_u64()]
+ t.clips.push(Clip{up:s.clip,way:way,even:false,hard:true,box:meet(u.box,t.ways[way.to_u64()].box),use0:0,use1:0})
+ s.clip=(t.clips.len()-1).to_u32()
+}
+// A letter that is a little drawing. It is played once and stamped wherever it stands.
+fn type3(f:File,mut k:Keep,mut w:World,mut t:Tape,s:Stage,fi:u64,code:u32,place:Mat,tinted:bool,deep:u64) needs { std.sys.Fs } {
+ if code>255 || deep>6 { return }
+ let key = (fi<<8|code.to_u64())
+ let id = NO
+ if deep==0 { if w.cells.get_view(key) is .Some(i) { id=i.to_owned() } }
+ if id==NO {
+  let o = f.real(mut k,w.shelf.fonts[fi].procs[code.to_u64()])
+  let sub = Tape.new()
+  if o is .Stream{..} {
+   let st = opening(SAME)
+   st.fill=Paint{kind:GIVEN,rgb:0,id:0}
+   st.line=Paint{kind:GIVEN,rgb:0,id:0}
+   let data = f.data(mut k,o)
+   let res = w.shelf.fonts[fi].res.clone()
+   play(f,mut k,mut w,mut sub,data,res,st,tinted,deep+1)
+  }
+  sub.letters.clear()
+  sub.text.clear()
+  let b = NOWHERE
+  for x in sub.ops { b=cover(b,x.box) }
+  sub.box=b
+  t.subs.push(move sub)
+  id=(t.subs.len()-1).to_u32()
+  if deep==0 { w.cells.insert(key,id) }
+ }
+ if t.subs[id.to_u64()].ops.is_empty() { return }
+ let m = times(w.shelf.fonts[fi].m,place)
+ t.prints.push(Print{sub:id,m:m})
+ emit(mut t,s,STAMP,s.fill,s.fa,(t.prints.len()-1).to_u32(),0,false,moved(t.subs[id.to_u64()].box,m))
+}
+fn pattern(f:File,mut k:Keep,mut w:World,mut t:Tape,res:Dict,name:str,base:Mat,under:u32,deep:u64) -> Paint needs { std.sys.Fs } {
+ let ps = f.dict(mut k,res,"Pattern")
+ let o = f.val(mut k,ps,name)
+ let d = dict_of(o.clone())
+ let m = times(matrix_of(f,mut k,d,"Matrix"),base)
+ if f.int(mut k,d,"PatternType",0)==2 {
+  let id = shading(f,mut k,mut t,res,d.raw("Shading"),m)
+  if id==NO { return Paint{kind:SOLID,rgb:0,id:0} }
+  return Paint{kind:SHADES,rgb:under,id:id}
+ }
+ if !(o is .Stream{..}) || deep>8 { return solid(under) }
+ let .Some(b) = box_of(f,mut k,d,"BBox") else { return solid(under) }
+ let sub = Tape.new()
+ let st = opening(SAME)
+ clip_box(mut sub,mut st,b)
+ let plain = f.int(mut k,d,"PaintType",1)==2
+ if plain { st.fill=Paint{kind:GIVEN,rgb:0,id:0}; st.line=st.fill }
+ let own = f.dict(mut k,d,"Resources")
+ let data = f.data(mut k,o)
+ play(f,mut k,mut w,mut sub,data,own,st,plain,deep+1)
+ sub.letters.clear()
+ sub.text.clear()
+ sub.box=b
+ let dx = f.num(mut k,d,"XStep",0.0)
+ let dy = f.num(mut k,d,"YStep",0.0)
+ t.subs.push(move sub)
+ t.tiles.push(Tile{sub:(t.subs.len()-1).to_u32(),m:m,box:b,dx:if dx==0.0 { (b.x1-b.x0).to_f64() } else { dx },dy:if dy==0.0 { (b.y1-b.y0).to_f64() } else { dy }})
+ Paint{kind:TILES,rgb:under,id:(t.tiles.len()-1).to_u32()}
+}
+fn shading(f:File,mut k:Keep,mut t:Tape,res:Dict,o:Obj,m:Mat) -> u32 {
+ let so = f.real(mut k,o)
+ let d = dict_of(so.clone())
+ let kind = f.int(mut k,d,"ShadingType",0)
+ if kind<1 || kind>7 { return NO }
+ let sp = read_space(f,mut k,res,d.raw("ColorSpace"),0)
+ let func = if d.has("Function") { read_func(f,mut k,d.raw("Function"),0) } else { Func.Same }
+ let has_f = d.has("Function")
+ let dom = f.nums(mut k,d,"Domain")
+ let sh = Shade{kind:kind.to_u8(),m:m,v:[],lut:[],e0:false,e1:false,box:box_of(f,mut k,d,"BBox") ?? EVERYWHERE,back:.None,mesh:[],tint:[],f:Func.Same,space:Space.Gray,dom:[],fm:SAME}
+ if d.has("Background") { sh.back=.Some(ink(sp,f.nums(mut k,d,"Background"))) }
+ if kind==1 {
+  sh.dom=if dom.len()>=4 { dom.clone() } else { [0.0,1.0,0.0,1.0] }
+  sh.fm=matrix_of(f,mut k,d,"Matrix")
+  sh.f=move func
+  sh.space=move sp
+ } else if kind<=3 {
+  sh.v=f.nums(mut k,d,"Coords")
+  if sh.v.len()<(if kind==2 { 4 } else { 6 }) { return NO }
+  let a = if dom.len()>1 { dom[0] } else { 0.0 }
+  let b = if dom.len()>1 { dom[1] } else { 1.0 }
+  for i in 0u64..256 { let one:Vec<f64> = [a+(b-a)*i.to_f64()/255.0]; sh.lut.push(ink(sp,run_func(func,one))) }
+  let e = f.list(mut k,d,"Extend")
+  if e.len()>1 { sh.e0=e[0] is .Flag(true); sh.e1=e[1] is .Flag(true) }
+ } else { mesh(f,mut k,so,d,kind,sp,func,has_f,mut sh) }
+ t.shades.push(move sh)
+ (t.shades.len()-1).to_u32()
+}
+// Meshes: every kind of them becomes triangles with a colour on each corner.
+struct Knot { x:f64, y:f64, c:Vec<f64> }
+fn tint_of(sp:Space,func:Func,has_f:bool,c:Vec<f64>) -> u32 { if has_f { ink(sp,run_func(func,c)) } else { ink(sp,c) } }
+fn tri(mut sh:Shade,sp:Space,func:Func,has_f:bool,a:Knot,b:Knot,c:Knot) {
+ if sh.tint.len()>1_500_000 { return }
+ for p in [(a.x,a.y),(b.x,b.y),(c.x,c.y)] { sh.mesh.push(p.0.to_f32()); sh.mesh.push(p.1.to_f32()) }
+ sh.tint.push(tint_of(sp,func,has_f,a.c))
+ sh.tint.push(tint_of(sp,func,has_f,b.c))
+ sh.tint.push(tint_of(sp,func,has_f,c.c))
+}
+fn mix(a:Vec<f64>,b:Vec<f64>,t:f64) -> Vec<f64> { let out:Vec<f64> = []; for i in 0..a.len() { out.push(a[i]+(g(b,i)-a[i])*t) }; out }
+fn mesh(f:File,mut k:Keep,o:Obj,d:Dict,kind:i64,sp:Space,func:Func,has_f:bool,mut sh:Shade) {
+ let raw = f.data(mut k,o)
+ let bc = f.count(mut k,d,"BitsPerCoordinate")
+ let bs = f.count(mut k,d,"BitsPerComponent")
+ let bf = f.count(mut k,d,"BitsPerFlag")
+ let dec = f.nums(mut k,d,"Decode")
+ if bc==0 || bc>32 || bs==0 || bs>16 || dec.len()<6 { return }
+ let nc:u64 = if has_f { 1 } else { parts_of(sp) }
+ while dec.len()<4+nc*2 { dec.push(0.0); dec.push(1.0) }
+ let p:u64 = 0
+ let total = raw.len()*8
+ let most_c = ((1u64<<bc)-1).to_f64()
+ let most_s = ((1u64<<bs)-1).to_f64()
+ if kind<=5 {
+  let per = std.f64.clamp(f.num(mut k,d,"VerticesPerRow",0.0),0.0,1.0e6).to_u64()
+  let ks:Vec<Knot> = []
+  let need2 = (if kind==4 { bf } else { 0 })+bc*2+bs*nc
+  let flags:Vec<u64> = []
+  while p+need2<=total && ks.len()<500_000 {
+   if kind==4 { flags.push(bits_at(raw,p,bf)&3); p+=bf }
+   let x = dec[0]+bits_at(raw,p,bc).to_f64()/most_c*(dec[1]-dec[0])
+   p+=bc
+   let y = dec[2]+bits_at(raw,p,bc).to_f64()/most_c*(dec[3]-dec[2])
+   p+=bc
+   let c:Vec<f64> = []
+   for j in 0..nc { c.push(dec[4+j*2]+bits_at(raw,p,bs).to_f64()/most_s*(dec[5+j*2]-dec[4+j*2])); p+=bs }
+   p=(p+7)/8*8
+   ks.push(Knot{x:x,y:y,c:move c})
+  }
+  if kind==5 {
+   if per<2 { return }
+   let rows = ks.len()/per
+   for r in 1..rows { for q in 1..per { let a = (r-1)*per+q-1; let b = r*per+q-1; tri(mut sh,sp,func,has_f,ks[a],ks[a+1],ks[b]); tri(mut sh,sp,func,has_f,ks[a+1],ks[b],ks[b+1]) } }
+  } else {
+   let a:u64 = 0
+   let b:u64 = 0
+   let c:u64 = 0
+   let i:u64 = 0
+   while i<ks.len() {
+    if flags[i]==0 || i<3 { if i+2>=ks.len() { break }; a=i; b=i+1; c=i+2; i+=3 } else if flags[i]==1 { a=b; b=c; c=i; i+=1 } else { b=c; c=i; i+=1 }
+    tri(mut sh,sp,func,has_f,ks[a],ks[b],ks[c])
+   }
+  }
+  return
+ }
+ // Coons and tensor patches, cut into a grid of twelve by twelve.
+ let px4 = Vec.filled<f64>(16,0.0)
+ let py4 = Vec.filled<f64>(16,0.0)
+ let cs:Vec<Vec<f64>> = [[],[],[],[]]
+ let ring2:[u64;12] = [0,1,2,3,7,11,15,14,13,12,8,4]
+ let patches:u64 = 0
+ while p+bf<=total && patches<20_000 {
+  patches+=1
+  let fl = bits_at(raw,p,bf)&3
+  p+=bf
+  let from:u64 = 0
+  let cfrom:u64 = 0
+  if fl!=0 {
+   let s:u64 = if fl==1 { 3 } else if fl==2 { 6 } else { 9 }
+   let ox = px4.clone()
+   let oy = py4.clone()
+   for i in 0u64..4 { let a = ring2[(s+i)%12]; px4[ring2[i]]=ox[a]; py4[ring2[i]]=oy[a] }
+   let oc = cs.clone()
+   cs[0]=oc[fl].clone()
+   cs[1]=oc[(fl+1)&3].clone()
+   from=4
+   cfrom=2
+  }
+  let n:u64 = if kind==6 { 12 } else { 16 }
+  if p+(n-from)*bc*2+(4-cfrom)*bs*nc>total { break }
+  for i in from..n {
+   let j = if i<12 { ring2[i] } else { [5u64,6,10,9][i-12] }
+   px4[j]=dec[0]+bits_at(raw,p,bc).to_f64()/most_c*(dec[1]-dec[0])
+   p+=bc
+   py4[j]=dec[2]+bits_at(raw,p,bc).to_f64()/most_c*(dec[3]-dec[2])
+   p+=bc
+  }
+  for i in cfrom..4 { let c:Vec<f64> = []; for j in 0..nc { c.push(dec[4+j*2]+bits_at(raw,p,bs).to_f64()/most_s*(dec[5+j*2]-dec[4+j*2])); p+=bs }; cs[i]=move c }
+  p=(p+7)/8*8
+  if kind==6 { inner(mut px4); inner(mut py4) }
+  let grid:Vec<Knot> = []
+  let n2:u64 = 12
+  for a in 0..=n2 { for b in 0..=n2 {
+   let u = a.to_f64()/n2.to_f64()
+   let v = b.to_f64()/n2.to_f64()
+   let bu = bern(u)
+   let bv = bern(v)
+   let x:f64 = 0.0
+   let y:f64 = 0.0
+   for i in 0u64..4 { for j in 0u64..4 { let w = bu[i]*bv[j]; x+=w*px4[i*4+j]; y+=w*py4[i*4+j] } }
+   grid.push(Knot{x:x,y:y,c:mix(mix(cs[0],cs[1],v),mix(cs[3],cs[2],v),u)})
+  } }
+  for a in 0..n2 { for b in 0..n2 { let q = a*(n2+1)+b; tri(mut sh,sp,func,has_f,grid[q],grid[q+1],grid[q+n2+1]); tri(mut sh,sp,func,has_f,grid[q+1],grid[q+n2+1],grid[q+n2+2]) } }
+ }
+}
+fn bern(t:f64) -> [f64;4] { let s = 1.0-t; [s*s*s,3.0*s*s*t,3.0*s*t*t,t*t*t] }
+fn inner(mut p:Vec<f64>) {
+ p[5]=(0.0-4.0*p[0]+6.0*(p[1]+p[4])-2.0*(p[3]+p[12])+3.0*(p[13]+p[7])-p[15])/9.0
+ p[6]=(0.0-4.0*p[3]+6.0*(p[2]+p[7])-2.0*(p[0]+p[15])+3.0*(p[14]+p[4])-p[12])/9.0
+ p[9]=(0.0-4.0*p[12]+6.0*(p[13]+p[8])-2.0*(p[15]+p[0])+3.0*(p[1]+p[11])-p[3])/9.0
+ p[10]=(0.0-4.0*p[15]+6.0*(p[14]+p[11])-2.0*(p[12]+p[3])+3.0*(p[2]+p[8])-p[0])/9.0
+}
+// A whole page: its content, then what is stuck onto it.
+fn tape_of(f:File,mut k:Keep,mut w:World,s:Sheet,ch:[Change]=[]) -> Tape needs { std.sys.Fs } {
+ let t = Tape.new()
+ t.box=s.crop
+ w.budget=0
+ w.cells=Map.new()
+ let d = dict_of(load(f,mut k,s.n))
+ let res = stock_of(f,mut k,s)
+ let c = f.val(mut k,d,"Contents")
+ let data:Vec<u8> = []
+ if c is .Stream{..} { data=f.data(mut k,c) } else if c is .List(l) { for x in l { let o = f.real(mut k,x); data.push_bytes(f.data(mut k,o)); data.push(10) } }
+ play(f,mut k,mut w,mut t,data,res,opening(SAME),false,0)
+ let notes = f.val(mut k,d,"Annots")
+ // What stands in marks and form fields is not the page's own text.
+ t.body=t.letters.len()
+ if notes is .List(l) {
+  for i in 0..l.len() {
+   let gone = false
+   for c in ch { if c.op==DROPPED && c.spot.to_u64()==i { gone=true } }
+   if !gone { let nd = dict_of(f.real(mut k,l[i])); note(f,mut k,mut w,mut t,nd) }
+  }
+ }
+ for c in ch { if c.op==ADDED { note(f,mut k,mut w,mut t,note_dict(c)) } }
+ t
+}
+fn note(f:File,mut k:Keep,mut w:World,mut t:Tape,d:Dict) needs { std.sys.Fs } {
+ let flags = f.count(mut k,d,"F")
+ let kind = f.name(mut k,d,"Subtype")
+ if flags&2!=0 || flags&32!=0 || kind=="Popup" || kind=="Link" && !d.has("AP") { return }
+ if d.has("OC") && unseen(f,mut k,w,d.raw("OC")) { return }
+ let ap = f.dict(mut k,d,"AP")
+ let o = f.val(mut k,ap,"N")
+ if o is .Dict(states) { let a = f.name(mut k,d,"AS"); o=if a=="" { Obj.Null } else { f.val(mut k,states,a) } }
+ let .Some(r) = box_of(f,mut k,d,"Rect") else { return }
+ // A note looks the same whoever wrote it. The symbols other apps draw cover the words beneath them.
+ if kind=="Text" {
+  if is_reply(d) { return }
+  let look = opening(mat((r.x1-r.x0).to_f64()/20.0,0.0,0.0,(r.y1-r.y0).to_f64()/20.0,r.x0.to_f64(),r.y0.to_f64()))
+  play(f,mut k,mut w,mut t,NOTE_LOOK,Dict.new(),look,false,1)
+  return
+ }
+ let .Stream{d:xd,..} = o else { plain_note(f,mut k,mut t,d,kind); return }
+ let .Some(b) = box_of(f,mut k,xd,"BBox") else { return }
+ let q = moved(b,matrix_of(f,mut k,xd,"Matrix"))
+ let ww = (q.x1-q.x0).to_f64()
+ let hh = (q.y1-q.y0).to_f64()
+ if ww<=0.0 || hh<=0.0 { return }
+ let sx = (r.x1-r.x0).to_f64()/ww
+ let sy = (r.y1-r.y0).to_f64()/hh
+ let s = opening(mat(sx,0.0,0.0,sy,r.x0.to_f64()-q.x0.to_f64()*sx,r.y0.to_f64()-q.y0.to_f64()*sy))
+ if kind=="Highlight" { s.blend=1 }
+ let l0 = t.letters.len()
+ let x0 = t.text.len()
+ form(f,mut k,mut w,mut t,o,Dict.new(),s,false,1)
+ if kind!="Widget" && kind!="FreeText" { t.letters.truncate(l0); t.text.truncate(x0) }
+}
+// A mark without a drawing of its own gets the obvious one.
+fn plain_note(f:File,mut k:Keep,mut t:Tape,d:Dict,kind:str) {
+ if kind!="Highlight" && kind!="Underline" && kind!="StrikeOut" && kind!="Squiggly" { return }
+ let c = f.nums(mut k,d,"C")
+ let col = if c.len()==3 { ink(Space.Rgb,c) } else if c.len()==4 { ink(Space.Cmyk,c) } else if c.len()==1 { ink(Space.Gray,c) } else { 0xff00d4ff }
+ let v = f.nums(mut k,d,"QuadPoints")
+ let s = opening(SAME)
+ s.fa=f.num(mut k,d,"CA",1.0).to_f32()
+ s.fill=solid(col)
+ if kind=="Highlight" { s.blend=1 }
+ let i:u64 = 0
+ while i+7<v.len() {
+  // Two corners on top, two below, in the order everybody writes them.
+  let p:[(f64,f64);4] = [(v[i],v[i+1]),(v[i+2],v[i+3]),(v[i+6],v[i+7]),(v[i+4],v[i+5])]
+  if kind!="Highlight" {
+   let e = if kind=="StrikeOut" { 0.45f64 } else { 0.08 }
+   let h = 0.06
+   let a = p[3]
+   let b = p[2]
+   let ux = p[0].0-a.0
+   let uy = p[0].1-a.1
+   p=[(a.0+ux*(e+h),a.1+uy*(e+h)),(b.0+ux*(e+h),b.1+uy*(e+h)),(b.0+ux*e,b.1+uy*e),(a.0+ux*e,a.1+uy*e)]
+  }
+  let v0 = t.verbs.len()
+  let p0 = t.pts.len()
+  for q in 0u64..4 { t.verbs.push(if q==0 { MOVE } else { LINE }); t.pts.push(p[q].0.to_f32()); t.pts.push(p[q].1.to_f32()) }
+  t.verbs.push(CLOSE)
+  let way = t.way(v0,p0)
+  emit(mut t,s,FILL,s.fill,s.fa,way,0,false,t.ways[way.to_u64()].box)
+  i+=8
+ }
+}

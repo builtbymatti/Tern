@@ -1,0 +1,50 @@
+namespace engine
+// JPEG 2000 is the one picture format unpacked by the system (ImageIO). Everything else is read here.
+@repr(C) @derive(Copy)
+struct Stretch { at:u64, n:u64 }
+shareable extern service Pix {
+ fn data(alloc:u64,d:[u8]) -> u64 = "CFDataCreate"
+ fn size(d:u64) -> u64 = "CFDataGetLength"
+ fn copy(d:u64,move r:Stretch,mut out:[u8]) = "CFDataGetBytes"
+ fn let_go(o:u64) = "CFRelease"
+ fn source(d:u64,options:u64) -> u64 = "CGImageSourceCreateWithData"
+ fn first(s:u64,i:u64,options:u64) -> u64 = "CGImageSourceCreateImageAtIndex"
+ fn wide(i:u64) -> u64 = "CGImageGetWidth"
+ fn high(i:u64) -> u64 = "CGImageGetHeight"
+ fn bits(i:u64) -> u64 = "CGImageGetBitsPerComponent"
+ fn each(i:u64) -> u64 = "CGImageGetBitsPerPixel"
+ fn row(i:u64) -> u64 = "CGImageGetBytesPerRow"
+ fn info(i:u64) -> u32 = "CGImageGetBitmapInfo"
+ fn provider(i:u64) -> u64 = "CGImageGetDataProvider"
+ fn pixels(p:u64) -> u64 = "CGDataProviderCopyData"
+}
+// Samples as they are in the picture: size, how many a pixel has, bits each, bytes a row.
+struct Plain { w:u64, h:u64, n:u64, bits:u64, row:u64, d:Vec<u8> }
+fn unjpx(b:[u8]) -> Plain needs { Pix } {
+ let none = Plain{w:0,h:0,n:0,bits:0,row:0,d:[]}
+ let d = Pix.data(0,b)
+ if d==0 { return none }
+ let s = Pix.source(d,0)
+ let i = if s==0 { 0 } else { Pix.first(s,0,0) }
+ if i!=0 {
+  let p = Pix.pixels(Pix.provider(i))
+  if p!=0 {
+   let bits = Pix.bits(i)
+   let each = Pix.each(i)
+   let info = Pix.info(i)
+   let n = Pix.size(p)
+   if (bits==8 || bits==16) && each>=bits && n<2_000_000_000 {
+    let out = Vec.filled<u8>(n,0)
+    Pix.copy(p,Stretch{at:0,n:n},mut out.view_of_mut())
+    // Sixteen bits may come with the small half first.
+    if bits==16 && info&0x7000==0x1000 { let j:u64 = 0; while j+1<n { let a = out[j]; out[j]=out[j+1]; out[j+1]=a; j+=2 } }
+    none=Plain{w:Pix.wide(i),h:Pix.high(i),n:each/bits,bits:bits,row:Pix.row(i),d:move out}
+   }
+   Pix.let_go(p)
+  }
+  Pix.let_go(i)
+ }
+ if s!=0 { Pix.let_go(s) }
+ Pix.let_go(d)
+ none
+}

@@ -1,0 +1,244 @@
+namespace engine
+// Runs a tape over one band.
+fn Band.sheet(mut b:Band) -> Vec<u32> { if b.spare.try_pop() is .Some(v) { return v.clone() }; Vec.filled<u32>(b.w*b.h,0) }
+fn Band.give_back(mut b:Band,move v:Vec<u32>,f:Frame) { for y in f.y0..f.y1 { flood(mut v.view_of_mut(),y*b.w+f.x0,y*b.w+f.x1,0) }; if b.spare.len()<8 { b.spare.push(move v) } }
+struct Site { world:view World, casts:view Casts }
+fn hard_clip(t:Tape,id:u32) -> u32 { let i = id; while i!=NO { let c = t.clips[i.to_u64()]; if !c.hard { return NO }; if c.way!=NO { return i }; i=c.up }; NO }
+fn clip_mask(t:Tape,id:u32,m:Mat,mut b:Band,mut masks:Vec<Mask>) -> u64 {
+ for i in 0..masks.len() { if masks[i].id==id { return i } }
+ let c = t.clips[id.to_u64()]
+ let up = hard_clip(t,c.up)
+ let above = if up!=NO { clip_mask(t,up,m,mut b,mut masks) } else { NONE64 }
+ let f = frame(moved(c.box,m),b.w,b.h)
+ if none(f) { f=Frame{x0:0,y0:0,x1:0,y1:0} }
+ let v = Vec.filled<u8>((f.x1-f.x0)*(f.y1-f.y0),0)
+ if !none(f) {
+  b.way(t,t.ways[c.way.to_u64()],m)
+  for y in b.top..b.low {
+   if y<f.y0 || y>=f.y1 { b.wipe(y); continue }
+   if !b.cover_row(y,c.even,f) { continue }
+   let o = (y-f.y0)*(f.x1-f.x0)
+   for x in f.x0..f.x1 { let k = b.cov[x]; if k>0 { let q = if above==NONE64 { 255 } else { mask_at(masks[above],x,y) }; v[o+x-f.x0]=((k*q)>>8).to_u8() } }
+  }
+  b.rest()
+ }
+ masks.push(Mask{id:id,f:f,v:move v})
+ masks.len()-1
+}
+fn veil_mask(s:Site,t:Tape,id:u32,m:Mat,mut b:Band,mut masks:Vec<Mask>,deep:u64) -> u64 {
+ let key = id|0x80000000
+ for i in 0..masks.len() { if masks[i].id==key { return i } }
+ let e = t.veils[id.to_u64()]
+ let sheet = b.sheet()
+ let all = Frame{x0:0,y0:0,x1:b.w,y1:b.h}
+ if e.lum { for i in 0..sheet.len() { sheet[i]=e.back } }
+ run(s,t.subs[e.sub.to_u64()],m,mut b,mut sheet.view_of_mut(),0xff000000,[],deep+1,true)
+ let v = Vec.with_capacity_u8(b.w*b.h)
+ for p in sheet { let q = if e.lum { ((p&255)*77+(p>>8&255)*151+(p>>16&255)*28)>>8 } else { p>>24 }; v.push(if e.map.is_empty() { q.to_u8() } else { e.map[q.to_u64()] }) }
+ b.give_back(move sheet,all)
+ masks.push(Mask{id:key,f:all,v:move v})
+ masks.len()-1
+}
+fn cover_all(mut b:Band,f:Frame) { for x in f.x0..f.x1 { b.cov[x]=256 } }
+fn run(s:Site,t:Tape,m:Mat,mut b:Band,mut dst:[u32],given:u32,boxes:[Area],deep:u64,snap:bool) { run_part(s,t,0,t.ops.len(),m,mut b,mut dst,given,boxes,deep,snap) }
+fn run_part(s:Site,t:Tape,from:u64,to:u64,m:Mat,mut b:Band,mut dst:[u32],given:u32,boxes:[Area],deep:u64,snap:bool) {
+ if deep>16 { return }
+ let masks:Vec<Mask> = []
+ let hh = b.h.to_f32()
+ let ww = b.w.to_f32()
+ let i = from
+ while i<to {
+  let o = t.ops[i]
+  i+=1
+  if o.kind==SKIP || o.kind==POP { continue }
+  let box = if i-1<boxes.len() { boxes[i-1] } else { moved(o.box,m) }
+  let out = box.y1<=0.0 || box.y0>=hh || box.x1<=0.0 || box.x0>=ww
+  if o.kind==PUSH {
+   let level:u64 = 1
+   let j = i
+   while j<to { if t.ops[j].kind==PUSH { level+=1 } else if t.ops[j].kind==POP { level-=1; if level==0 { break } }; j+=1 }
+   if !out {
+    let f = frame(box,b.w,b.h)
+    if !none(f) {
+     let sheet = b.sheet()
+     run_part(s,t,i,j,m,mut b,mut sheet.view_of_mut(),given,boxes,deep+1,snap)
+     if masks.len()>12 { masks.clear() }
+     let hc = hard_clip(t,o.clip)
+     let cm = if hc!=NO { clip_mask(t,hc,m,mut b,mut masks) } else { NONE64 }
+     let vm = if o.veil!=NO { veil_mask(s,t,o.veil,m,mut b,mut masks,deep) } else { NONE64 }
+     let w = b.w
+     let src = Src.Sheet2{px:move sheet,w:w}
+     for y in f.y0..f.y1 { cover_all(mut b,f); b.mix_row(mut dst,y,f,src,Look{alpha:o.alpha,blend:o.blend,even:false},masks,cm,vm) }
+     match move src { .Sheet2{px:p,..} => b.give_back(move p,f), _ => () }
+    }
+   }
+   i=std.num.min(j+1,to)
+   continue
+  }
+  if out { continue }
+  let c = t.clips[o.clip.to_u64()]
+  let f = frame(if c.box.x0<=0.0-1.0e8 { Area{x0:0.0,y0:0.0,x1:ww,y1:hh} } else { moved(c.box,m) },b.w,b.h)
+  if none(f) { continue }
+  if o.kind==STAMP {
+   let p = t.prints[o.a.to_u64()]
+   let col = if o.paint.kind==GIVEN { given } else { o.paint.rgb|0xff000000 }
+   if o.alpha>=0.999 && o.blend==0 && !c.hard && o.veil==NO && f.x0==0 && f.x1==b.w && f.y0==0 && f.y1==b.h { run(s,t.subs[p.sub.to_u64()],times(p.m,m),mut b,mut dst,col,[],deep+1,false) }
+   else {
+    let sheet = b.sheet()
+    run(s,t.subs[p.sub.to_u64()],times(p.m,m),mut b,mut sheet.view_of_mut(),col,[],deep+1,false)
+    if masks.len()>12 { masks.clear() }
+    let hc = hard_clip(t,o.clip)
+    let cm = if hc!=NO { clip_mask(t,hc,m,mut b,mut masks) } else { NONE64 }
+    let vm = if o.veil!=NO { veil_mask(s,t,o.veil,m,mut b,mut masks,deep) } else { NONE64 }
+    let w = b.w
+    let src = Src.Sheet2{px:move sheet,w:w}
+    for y in f.y0..f.y1 { cover_all(mut b,f); b.mix_row(mut dst,y,f,src,Look{alpha:o.alpha,blend:o.blend,even:false},masks,cm,vm) }
+    match move src { .Sheet2{px:p2,..} => { let all = Frame{x0:0,y0:0,x1:b.w,y1:b.h}; b.give_back(move p2,all) }, _ => () }
+   }
+   continue
+  }
+  if masks.len()>12 { masks.clear() }
+  let hc = hard_clip(t,o.clip)
+  let cm = if hc!=NO { clip_mask(t,hc,m,mut b,mut masks) } else { NONE64 }
+  let vm = if o.veil!=NO { veil_mask(s,t,o.veil,m,mut b,mut masks,deep) } else { NONE64 }
+  let look = Look{alpha:o.alpha,blend:o.blend,even:o.even}
+  let inked = o.kind==PICTURE && (o.paint.kind==TILES || o.paint.kind==SHADES) && s.world.album.pics[t.shots[o.a.to_u64()].pic.to_u64()].stencil
+  if o.kind==PICTURE && !inked {
+   let shot = t.shots[o.a.to_u64()]
+   let l = lay(s.world.album.pics[shot.pic.to_u64()],times(shot.m,m),snap)
+   let .Some(ci) = s.casts.by.get_view(cast_key(shot.pic,l.w,l.h)) else { continue }
+   let cast = s.casts.list[ci.to_owned().to_u64()]
+   let tint = if o.paint.kind==GIVEN { given } else { o.paint.rgb|0xff000000 }
+   let src = Src.Image{c:cast,m:l.inv,soft:l.soft,tint:tint,plain:l.plain && cast.w==l.w && cast.h==l.h}
+   if l.upright {
+    let g2 = frame(l.box,b.w,b.h)
+    let q = Frame{x0:std.num.max(f.x0,g2.x0),y0:std.num.max(f.y0,g2.y0),x1:std.num.min(f.x1,g2.x1),y1:std.num.min(f.y1,g2.y1)}
+    if !none(q) { for y in q.y0..q.y1 { cover_all(mut b,q); b.mix_row(mut dst,y,q,src,look,masks,cm,vm) } }
+   } else {
+    let q = times(shot.m,m)
+    b.fresh()
+    b.start(px(q,0.0,0.0).to_f32(),py(q,0.0,0.0).to_f32())
+    for (x,y) in [(1.0f64,0.0f64),(1.0,1.0),(0.0,1.0)] { b.to(px(q,x,y).to_f32(),py(q,x,y).to_f32()) }
+    b.close()
+    b.fancy(mut dst,f,src,look,masks,cm,vm)
+   }
+   continue
+  }
+  if o.kind==SHADE_OP {
+   let src = paint_src(s,t,o.paint,m,mut b,given,deep,f,box)
+   for y in f.y0..f.y1 { cover_all(mut b,f); b.mix_row(mut dst,y,f,src,look,masks,cm,vm) }
+   src_back(mut b,move src)
+   continue
+  }
+  // A stencil filled with a pattern: the stencil alone first, as a mask.
+  if inked {
+   let sheet = b.sheet()
+   let one = Op{paint:solid(0xff000000),alpha:1.0,blend:0,clip:0,veil:NO,..o}
+   let alone = Tape{ops:[one],shots:[t.shots[o.a.to_u64()]],..Tape.new()}
+   alone.ops[0].a=0
+   run(s,alone,m,mut b,mut sheet.view_of_mut(),0xff000000,[],deep+1,snap)
+   let src = paint_src(s,t,o.paint,m,mut b,given,deep,f,box)
+   for y in f.y0..f.y1 { for x in f.x0..f.x1 { let q = sheet[y*b.w+x]>>24; b.cov[x]=q+(q>>7) }; b.mix_row(mut dst,y,f,src,look,masks,cm,vm) }
+   src_back(mut b,move src)
+   let all = Frame{x0:0,y0:0,x1:b.w,y1:b.h}
+   b.give_back(move sheet,all)
+   continue
+  }
+  // Shapes: gather the edges, then pour the paint.
+  if o.kind==FILL { b.way(t,t.ways[o.a.to_u64()],m) } else if o.kind==STROKE { b.stroke(t,t.ways[o.a.to_u64()],t.nibs[o.b.to_u64()],m) } else { b.letters(s.world.shelf,t,o.a.to_u64(),o.b.to_u64(),m,f) }
+  if b.low<=b.top { b.rest(); continue }
+  let plain = o.paint.kind==SOLID || o.paint.kind==GIVEN
+  let col = if o.paint.kind==GIVEN { given } else { o.paint.rgb }
+  if plain && col>>24==0 { for y in b.top..b.low { b.wipe(y) }; b.rest(); continue }
+  if plain && cm==NONE64 && vm==NONE64 && o.blend==0 { b.flat(mut dst,f,col,o.alpha,o.even); continue }
+  if plain { b.fancy(mut dst,f,Src.Flat{c:col},look,masks,cm,vm); continue }
+  // The pattern is drawn with the same tools, so the shape waits in a mask of its own.
+  let v = Vec.filled<u8>(b.w*b.h,0)
+  for y in b.top..b.low { if b.cover_row(y,o.even,f) { for x in f.x0..f.x1 { v[y*b.w+x]=std.num.min(b.cov[x],255).to_u8() } } }
+  let y0 = std.num.max(b.top,f.y0)
+  let y1 = std.num.min(b.low,f.y1)
+  b.rest()
+  if y1<=y0 { continue }
+  let src = paint_src(s,t,o.paint,m,mut b,given,deep,Frame{x0:f.x0,y0:y0,x1:f.x1,y1:y1},box)
+  for y in y0..y1 { for x in f.x0..f.x1 { let q = v[y*b.w+x].to_u32(); b.cov[x]=q+(q>>7) }; b.mix_row(mut dst,y,f,src,look,masks,cm,vm) }
+  src_back(mut b,move src)
+ }
+}
+fn src_back(mut b:Band,move s:Src) { match move s { .Sheet2{px:p,..} => { let all = Frame{x0:0,y0:0,x1:b.w,y1:b.h}; b.give_back(move p,all) }, _ => () } }
+fn paint_src(s:Site,t:Tape,p:Paint,m:Mat,mut b:Band,given:u32,deep:u64,f:Frame,dev:Area) -> Src {
+ if p.kind==SHADES {
+  let sh = t.shades[p.id.to_u64()]
+  let q = times(sh.m,m)
+  if sh.kind>=4 { let sheet = b.sheet(); if sh.back is .Some(c) { for i in 0..sheet.len() { sheet[i]=c } }; triangles(sh,q,mut sheet,b.w,b.h); return .Sheet2{px:move sheet,w:b.w} }
+  return .Ramp{s:t.shades[p.id.to_u64()],m:undo(q)}
+ }
+ let q = t.tiles[p.id.to_u64()]
+ let sub = t.subs[q.sub.to_u64()]
+ let g2 = times(q.m,m)
+ let inv = undo(g2)
+ let col = if p.rgb>>24==0 { given } else { p.rgb }
+ // How many cells fall into the frame.
+ let a = moved(Area{x0:f.x0.to_f32(),y0:f.y0.to_f32(),x1:f.x1.to_f32(),y1:f.y1.to_f32()},inv)
+ let dx = q.dx.abs()
+ let dy = q.dy.abs()
+ let i0 = ((a.x0.to_f64()-q.box.x1.to_f64())/dx).ceil()
+ let i1 = ((a.x1.to_f64()-q.box.x0.to_f64())/dx).floor()
+ let j0 = ((a.y0.to_f64()-q.box.y1.to_f64())/dy).ceil()
+ let j1 = ((a.y1.to_f64()-q.box.y0.to_f64())/dy).floor()
+ let (cm,cw,ch) = cell_size(q,g2)
+ if by_cell(q,g2,cells_in(q,g2,dev)) {
+  // One cell as a picture, repeated.
+  let sh = std.num.max(ch,1)
+  let small = Band.new(cw,sh)
+  let cell = Vec.filled<u32>(cw*sh,0)
+  run(s,sub,cm,mut small,mut cell.view_of_mut(),col,[],deep+1,false)
+  return .Cell{px:move cell,w:cw,h:sh,m:inv,x0:q.box.x0.to_f64(),y0:q.box.y0.to_f64(),dx:dx,dy:dy}
+ }
+ let sheet = b.sheet()
+ let j = j0
+ while j<=j1 { let i = i0; while i<=i1 { run(s,sub,times(mat(1.0,0.0,0.0,1.0,i*dx,j*dy),g2),mut b,mut sheet.view_of_mut(),col,[],deep+1,false); i+=1.0 }; j+=1.0 }
+ .Sheet2{px:move sheet,w:b.w}
+}
+// A page, or a part of it, as pixels. `m` brings the page's space to this picture.
+const ROWS:u64 = 64
+struct Plan { boxes:Vec<Area>, mixes:bool, m:Mat, wide:u64, paper:u32 }
+fn plan_of(t:Tape,m:Mat,wide:u64,paper:u32) -> Plan {
+ let p = Plan{boxes:Vec.with_capacity(t.ops.len()),mixes:false,m:m,wide:wide,paper:paper}
+ for o in t.ops { p.boxes.push(moved(o.box,m)) }
+ // Colours that mix with what is below see only the page's own content, never the paper: that comes last.
+ let level:u64 = 0
+ for o in t.ops { if o.kind==POP { level-=1; continue }; if level==0 && o.blend>1 && o.kind!=SKIP { p.mixes=true }; if o.kind==PUSH { level+=1 } }
+ p
+}
+fn band_of(s:Site,t:Tape,p:Plan,i:u64,mut part:[u32]) {
+ part.fill(if p.mixes { 0 } else { p.paper })
+ let y0 = i*ROWS
+ let b = Band.new(p.wide,part.len()/p.wide)
+ let q = mat(p.m.a,p.m.b,p.m.c,p.m.d,p.m.e,p.m.f-y0.to_f64())
+ let own:Vec<Area> = Vec.with_capacity(p.boxes.len())
+ let off2 = y0.to_f32()
+ for a in p.boxes { own.push(Area{x0:a.x0,y0:a.y0-off2,x1:a.x1,y1:a.y1-off2}) }
+ run(s,t,q,mut b,mut part,0xff000000,own,0,true)
+ if p.mixes { for j in 0..part.len() { let c = part[j]; let a = 255-(c>>24); if a>0 { part[j]=c+dim(p.paper,a+(a>>7)) } } }
+}
+fn render(w:World,casts:Casts,t:Tape,m:Mat,wide:u64,mut out:[u32],paper:u32) needs { std.tasks.Tasks } {
+ let site = Site{world:w,casts:casts}
+ let p = plan_of(t,m,wide,paper)
+ std.tasks.par_for_chunks_mut(mut out,wide*ROWS) { (i:u64,mut part:[u32]) -> () => band_of(site,t,p,i,mut part) }
+}
+// The same, but every band goes straight into memory that is shared with the app, in the order the screen wants. Before
+// each one it looks at `note`, where the app writes when nobody waits for the drawing any more.
+fn render_out(w:World,casts:Casts,t:Tape,m:Mat,wide:u64,high:u64,pane:u64,note:u64,paper:u32) -> bool needs { std.tasks.Tasks, Pane } {
+ let site = Site{world:w,casts:casts}
+ let p = plan_of(t,m,wide,paper)
+ let list:Vec<u64> = Vec.from_fn<u64>((high+ROWS-1)/ROWS) { i => i }
+ // Bands take very different times, so every core fetches the next one when it is done.
+ let _ = std.tasks.par_map_dynamic(list,1) { (i:u64) -> u8 =>
+  if Pane.peek(note,1)!=0 { return 0 }
+  let part = Vec.filled<u32>(wide*std.num.min(ROWS,high-i*ROWS),0)
+  band_of(site,t,p,i,mut part.view_of_mut())
+  Pane.pour(pane+i*ROWS*wide*4,part.len(),part)
+  0
+ }
+ Pane.peek(note,1)==0
+}

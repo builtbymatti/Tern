@@ -1,9 +1,9 @@
 Package {
  name: "tern"
- version: "0.4.0"
+ version: "0.5.0"
  entry: "tern.main"
  ffi: Ffi {
-  symbols: ["objc_*", "object_getClass", "sel_*", "class_*", "tern_*", "puts", "exit", "alarm", "CFAbsoluteTimeGetCurrent", "CFShow", "NSAccessibilityPostNotificationWithUserInfo", "CTFontManagerRegisterFontsForURL", "MTLCopyAllDevices", "CGPath*", "CGContext*", "CGBitmapContext*", "CGColorSpaceCreateDeviceRGB", "CFRelease", "CGImage*"]
-  macos: Link { frameworks: ["AppKit", "Foundation", "PDFKit", "QuartzCore", "CoreGraphics", "CoreFoundation", "CoreText", "Metal"], libs: ["objc"] }
+  symbols: ["objc_*", "object_getClass", "sel_*", "class_*", "tern_*", "puts", "exit", "alarm", "CFAbsoluteTimeGetCurrent", "CFShow", "NSAccessibilityPostNotificationWithUserInfo", "CTFontManagerRegisterFontsForURL", "MTLCopyAllDevices", "CGPath*", "CGContext*", "CGBitmapContext*", "CGColorSpaceCreateDeviceRGB", "CGColorEqualToColor", "CGColorSpaceCreateWithName", "CGColorSpaceCopyPropertyList", "CGDataProviderCreateWithCFData", "CFRelease", "CGImage*", "shm_open", "shm_unlink", "ftruncate", "mmap", "munmap", "close", "write", "read", "memcpy", "signal"]
+  macos: Link { frameworks: ["AppKit", "Foundation", "IOSurface", "QuartzCore", "CoreGraphics", "CoreFoundation", "CoreText", "Metal"], libs: ["objc"] }
  }
 }
