@@ -107,6 +107,34 @@
 <div class="metric"><span>Adobe Acrobat</span><div class="track reference" aria-hidden="true"><div></div></div><strong>741 ms</strong></div></div>
 </div>
 </section>
+<section class="wrap engine" id="engine" aria-labelledby="engine-title">
+<div class="lead">
+<h2 id="engine-title">Next: our own engine.</h2>
+<div><p>Tern 0.5.0 reads and draws PDFs itself, in Blood, without Apple’s PDFKit. We timed it against 0.4.0 with a 400-page text document.</p>
+<p class="status-line">0.5.0 isn’t out yet. The download is still 0.4.0.</p>
+<p class="conditions">M1 Pro · 16 GB · macOS 26.0<br>Not comparable with the Acrobat test above.</p></div>
+</div>
+<div class="cells">
+<div><h3>Open the file</h3>
+<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:11.8892%"></div></div><strong>34 ms</strong></div>
+<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>283 ms</strong></div></div>
+<div><h3>Turn a page</h3>
+<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:48.0923%"></div></div><strong>5.3 ms</strong></div>
+<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>11 ms</strong></div></div>
+<div><h3>Zoom in</h3>
+<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:41.6918%"></div></div><strong>12 ms</strong></div>
+<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>29 ms</strong></div></div>
+<div><h3>Count every match</h3>
+<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:28.6909%"></div></div><strong>113 ms</strong></div>
+<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>394 ms</strong></div></div>
+<div><h3>Memory with it open</h3>
+<div class="metric"><span>0.5.0</span><div class="track" aria-hidden="true"><div style="width:64.2236%"></div></div><strong>103 MiB</strong></div>
+<div class="metric"><span>0.4.0</span><div class="track reference" aria-hidden="true"><div></div></div><strong>161 MiB</strong></div></div>
+<div class="slower"><h3>Not faster yet</h3>
+<p>In scans, jumping and zooming take up to 1.7 times as long as before. Pages packed with fine lines take up to 3.9 times as long. Those are next.</p>
+<button class="textlink" data-open="engine-bench">All the numbers <i>out</i></button></div>
+</div>
+</section>
 <div class="wrap specs">
 <div><s>search</s><h3>Search ahead.</h3><p>Four workers search in the background, starting near the page you’re reading. Jump to the first match while the rest come in.</p></div>
 <div><s>pages</s><h3>Travel light.</h3><p>Tern keeps the thumbnails you can see in memory, plus a row on either side. Page 947 can wait its turn.</p></div>
@@ -151,6 +179,49 @@
 <details><summary>Repeat the test</summary>
 <p>Save the PDF as tern-benchmark-manual-400.pdf. The observer closes each test instance after the capture. Leave those windows untouched. It needs screen recording access and the same layouts on a 2× display. Check both warmup captures for readable text. The sampling regions depend on the layout. Run the commands at the top of each downloaded Swift file with paths to both apps and the PDF. Exclude run 0. For launch times, compare the median and the 29th sorted value per app. To check bundle sizes, replace the example path and run this command for each app.</p>
 <pre><code>find "/path/to/Tern.app" -type f -exec stat -f %z {} + | awk '{sum += $1} END {print sum}'</code></pre><p>One MB is 1,000,000 bytes. One MiB is 1,048,576 bytes.</p></details>
+</dialog>
+<dialog id="engine-bench" aria-labelledby="engine-bench-title">
+<h2 id="engine-bench-title">Tern 0.5.0 and 0.4.0</h2>
+<p>This compares two versions of Tern. 0.4.0 draws with Apple’s PDFKit, 0.5.0 with our own engine. All values are medians. Bold marks values where 0.5.0 is more than 8% worse.</p>
+<table><thead><tr><td></td><th scope="col">0.4.0</th><th scope="col">0.5.0</th></tr></thead>
+<tbody><tr class="kind"><th colspan="3" scope="rowgroup">Text, 400 pages</th></tr>
+<tr><th scope="row">Open</th><td>283 ms</td><td>34 ms</td></tr>
+<tr class=worse><th scope="row">Jump to the middle</th><td>18 ms</td><td>20 ms</td></tr>
+<tr><th scope="row">Next page</th><td>11 ms</td><td>5.3 ms</td></tr>
+<tr><th scope="row">Zoom to 320%</th><td>29 ms</td><td>12 ms</td></tr>
+<tr><th scope="row">First match</th><td>47 ms</td><td>48 ms</td></tr>
+<tr><th scope="row">Every match</th><td>394 ms</td><td>113 ms</td></tr>
+<tr><th scope="row">Memory</th><td>161 MiB</td><td>103 MiB</td></tr>
+</tbody>
+<tbody><tr class="kind"><th colspan="3" scope="rowgroup">Scans, 60 pages</th></tr>
+<tr><th scope="row">Open</th><td>298 ms</td><td>66 ms</td></tr>
+<tr class=worse><th scope="row">Jump to the middle</th><td>29 ms</td><td>49 ms</td></tr>
+<tr><th scope="row">Next page</th><td>22 ms</td><td>7.4 ms</td></tr>
+<tr class=worse><th scope="row">Zoom to 320%</th><td>45 ms</td><td>71 ms</td></tr>
+<tr class=worse><th scope="row">Memory</th><td>188 MiB</td><td>221 MiB</td></tr>
+</tbody>
+<tbody><tr class="kind"><th colspan="3" scope="rowgroup">Dense drawings, 24 pages</th></tr>
+<tr class=worse><th scope="row">Open</th><td>173 ms</td><td>444 ms</td></tr>
+<tr class=worse><th scope="row">Jump to the middle</th><td>197 ms</td><td>539 ms</td></tr>
+<tr class=worse><th scope="row">Next page</th><td>132 ms</td><td>511 ms</td></tr>
+<tr><th scope="row">Zoom to 320%</th><td>457 ms</td><td>480 ms</td></tr>
+<tr class=worse><th scope="row">Memory</th><td>107 MiB</td><td>116 MiB</td></tr>
+</tbody>
+<tbody><tr class="kind"><th colspan="3" scope="rowgroup">Without a PDF</th></tr>
+<tr><th scope="row">Launch</th><td>101 ms</td><td>102 ms</td></tr>
+<tr class=worse><th scope="row">Memory</th><td>24 MiB</td><td>26 MiB</td></tr>
+</tbody>
+</table>
+<h3>About opening</h3>
+<p>Much of the time 0.4.0 takes to open a file is a pause before PDFKit sharpens the page. In three trials where we zoomed right after opening, it was sharp after 55 to 86 ms. You did have to sit through the pause, but the new engine isn’t eight times faster at drawing.</p>
+<h3>How we measured</h3>
+<p>Each clock starts with the command and stops when at least 99.9% of the visible page has sharp pixels in the window. The moment your display shows them isn’t included. We alternated the two versions after one warmup each, with 20 runs per version for text and scans, 10 for drawings, 15 for search and 30 for launch.</p>
+<p>Memory is the physical footprint of the app and its helpers nine seconds after launch, across five runs. The window and layout differ from our Acrobat test, so don’t compare these numbers with that one.</p>
+<p>We used an M1 Pro MacBook Pro with 16 GB of memory and macOS 26.0, on battery and with other programs open. The timings come from a build one change older than the memory readings. Another eight runs with text and scans showed no difference in speed.</p>
+<p>Every page of the drawings file has 14,000 transparent curves. It’s a stress test, and 0.5.0 doesn’t pass it yet.</p>
+<h3>What 0.5.0 can’t do yet</h3>
+<p>Without PDFKit, you can’t fill in forms or look up a word with a gesture. Scans lose the text macOS could recognize in some of them. Pages print as pictures. JPEG 2000 images are still unpacked by macOS.</p>
+<p>Raw data: <a href="benchmark/engine/sharp-manual-400.csv" download>Text</a> · <a href="benchmark/engine/sharp-scan-60.csv" download>Scans</a> · <a href="benchmark/engine/sharp-vector-24.csv" download>Drawings</a> · <a href="benchmark/engine/feel-manual-400.csv" download>Search</a> · <a href="benchmark/engine/launch.csv" download>Launch</a> · <a href="benchmark/engine/memory.csv" download>Memory</a> · <a href="benchmark/engine/fixtures.swift" download>Test file generator</a> · <a href="benchmark/manual-400.pdf" download>Text PDF</a></p>
 </dialog>
 <dialog id="bench" aria-labelledby="targets">
 <h2 id="targets">Searching 400 pages</h2>
